@@ -162,12 +162,13 @@ def test_empty_topic_targets_agent_dm(wake_env, monkeypatch):
     assert argv[i + 4] == "test-worker"
 
 
-def test_unmapped_board_keeps_legacy_spawn(wake_env, monkeypatch):
-    """No mapping entry -> not opted in -> `_default_spawn` unchanged."""
+def test_unmapped_board_keeps_legacy_spawn_for_origin_task(wake_env, monkeypatch):
+    """No mapping entry -> not opted in -> origin-carrying task keeps `_default_spawn`."""
     from hermes_cli import kanban_db as kb
 
     conn, _, _ = wake_env
-    tid = kb.create_task(conn, title="spawn-me", assignee="test-worker")
+    tid = kb.create_task(conn, title="spawn-me", assignee="test-worker", board="other")
+    _record_origin(conn, tid)
     calls = _capture_wakes(monkeypatch)
     spawned: list[str] = []
     monkeypatch.setattr(
@@ -175,15 +176,17 @@ def test_unmapped_board_keeps_legacy_spawn(wake_env, monkeypatch):
         lambda task, workspace, board=None: spawned.append(task.id) or 12345,
     )
 
-    kb.dispatch_once(conn)
+    kb.dispatch_once(conn, board="other")
 
     assert calls == [], "unmapped boards must never wake"
     assert spawned == [tid]
     assert kb.get_task(conn, tid).status == "running"
 
 
-def test_cli_created_task_falls_back_to_spawn(wake_env, monkeypatch):
-    """Ruling #7: a task with no origin chat keeps `_default_spawn`."""
+def test_cli_created_task_wakes_assignee_agent(wake_env, monkeypatch):
+    """Ruling #7 superseded (Evan 2026-11-30): a chatless/CLI-created task
+    wakes the ASSIGNEE agent via `-t` — never the legacy spawn, whose worker
+    notifications fall back to the home channel."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import projects_db as pdb
 
@@ -191,16 +194,32 @@ def test_cli_created_task_falls_back_to_spawn(wake_env, monkeypatch):
     pdb.set_board_topic(pconn, "default", "telegram:-100123:42")
     tid = kb.create_task(conn, title="cli-created", assignee="test-worker")
     calls = _capture_wakes(monkeypatch)
-    spawned: list[str] = []
     monkeypatch.setattr(
         kb, "_default_spawn",
-        lambda task, workspace, board=None: spawned.append(task.id) or 12345,
+        lambda *a, **k: pytest.fail("legacy spawn must not run for chatless tasks"),
     )
 
     kb.dispatch_once(conn)
 
-    assert calls == [], "origin-less tasks must not enter the wake path"
-    assert spawned == [tid]
+    # Two wakes fire for a chatless task: the status-change notification
+    # (🔄 → running) and the work-wake ("work kanban task …"). Both target
+    # the assignee agent — never the home channel.
+    assert len(calls) == 2, f"expected two agent wakes, got {calls}"
+    work_wakes = [c for c in calls if c[-1] == f"work kanban task {tid}"]
+    status_wakes = [c for c in calls if c[-1] != f"work kanban task {tid}"]
+    assert len(work_wakes) == 1
+    assert len(status_wakes) == 1
+    for argv in work_wakes:
+        i = argv.index("send")
+        # Bare assignee: send_cmd expands it to the agent's DM wake.
+        assert argv[i + 1 : i + 5] == [
+            "--task-id", tid, "-t", "test-worker",
+        ]
+    wa = status_wakes[0]
+    assert "-t" in wa and wa[wa.index("-t") + 1] == "test-worker"
+    rows = _events(conn, tid, "wake_fired")
+    assert len(rows) == 1, "wake_fired must be recorded on the claimed run"
+    assert kb.get_task(conn, tid).status == "running"
 
 
 def test_origin_task_on_mapped_board_wakes(wake_env, monkeypatch):

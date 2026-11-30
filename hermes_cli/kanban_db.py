@@ -11000,52 +11000,60 @@ def _make_wake_dispatch(
         task: Task, workspace: str, *, board: Optional[str] = None
     ) -> Optional[int]:
         spawn = fallback_spawn or _default_spawn
-        origin = get_origin_routing(conn, task.id) or {}
-        if not str(origin.get("chat_id") or "").strip():
-            return spawn(task, workspace, board=board)
-        # Per-task wake route: the task's OWN board column decides where
-        # the wake lands. Never the tick-level board, never an ambient
-        # pointer, never the dispatcher's cwd.
-        route = resolve_route(conn, task.board or DEFAULT_BOARD)
-        if route is None or not route.is_wake:
-            return spawn(task, workspace, board=board)
-        if route.topic:
-            target = f"{task.assignee}:{route.topic}"
-        else:
-            target = str(task.assignee)
-        prompt = f"work kanban task {task.id}"
-        from hermes_cli._subprocess_compat import spawn_detached
 
-        proc = spawn_detached(
-            [
-                *_resolve_hermes_argv(),
-                "send", "--task-id", task.id,
-                "-t", target, prompt,
-            ]
-        )
-        if proc is None:
-            # L1 law 1: a wake that could not even launch is a HARD sender-side
-            # error — never an ack. ``dispatch_once`` catches this and records
-            # a spawn failure, returning the task to ``ready`` for a retry
-            # instead of leaving a dead claim with no worker.
-            raise RuntimeError(
-                f"hermes send failed to launch wake for task {task.id}"
+        def _launch_wake(target: str) -> Optional[int]:
+            prompt = f"work kanban task {task.id}"
+            from hermes_cli._subprocess_compat import spawn_detached
+
+            proc = spawn_detached(
+                [
+                    *_resolve_hermes_argv(),
+                    "send", "--task-id", task.id,
+                    "-t", target, prompt,
+                ]
             )
-        _append_event(
-            conn, task.id, "wake_fired",
-            # L1 law 1 outcome truth: this seam is fire-and-forget, so launch
-            # is all it can honestly observe. ``delivery`` says exactly that —
-            # "launched", never "spawned"/"delivered" — so no reader mistakes
-            # a started subprocess for a turn that landed. ``pid`` is the
-            # observable handle; the intake's own dedupe/bind covers the rest.
-            {
-                "target": target,
-                "delivery": "launched",
-                "pid": getattr(proc, "pid", None),
-            },
-            run_id=_current_run_id(conn, task.id),
-        )
-        return None
+            if proc is None:
+                # L1 law 1: a wake that could not even launch is a HARD sender-side
+                # error — never an ack. ``dispatch_once`` catches this and records
+                # a spawn failure, returning the task to ``ready`` for a retry
+                # instead of leaving a dead claim with no worker.
+                raise RuntimeError(
+                    f"hermes send failed to launch wake for task {task.id}"
+                )
+            _append_event(
+                conn, task.id, "wake_fired",
+                # L1 law 1 outcome truth: this seam is fire-and-forget, so launch
+                # is all it can honestly observe. ``delivery`` says exactly that —
+                # "launched", never "spawned"/"delivered" — so no reader mistakes
+                # a started subprocess for a turn that landed. ``pid`` is the
+                # observable handle; the intake's own dedupe/bind covers the rest.
+                {
+                    "target": target,
+                    "delivery": "launched",
+                    "pid": getattr(proc, "pid", None),
+                },
+                run_id=_current_run_id(conn, task.id),
+            )
+            return None
+
+        origin = get_origin_routing(conn, task.id) or {}
+        if str(origin.get("chat_id") or "").strip():
+            # Origin-routed task: the wake follows the board's wake route
+            # (topic, or the assignee DM when the topic is unset). Boards
+            # that never opted in keep the legacy spawn path.
+            route = resolve_route(conn, task.board or DEFAULT_BOARD)
+            if route is None or not route.is_wake:
+                return spawn(task, workspace, board=board)
+            if route.topic:
+                return _launch_wake(f"{task.assignee}:{route.topic}")
+            return _launch_wake(str(task.assignee))
+
+        # Chatless / CLI-created task (no origin thread): wake the assignee
+        # AGENT directly via `-t` — never the legacy spawn, whose worker
+        # notifications fall back to the home channel (Evan 2026-11-30,
+        # routed via Gopher). The prompt carries the task id so intake binds
+        # it to the target session.
+        return _launch_wake(str(task.assignee))
 
     return _wake_dispatch
 

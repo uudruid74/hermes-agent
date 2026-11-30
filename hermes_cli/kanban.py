@@ -1341,6 +1341,50 @@ def _enqueue_kanban_session_notice(task: Any, human_msg: str) -> bool:
     return queued
 
 
+def _assignee_is_agent_profile(name: str) -> bool:
+    """True when *name* is a real agent profile (wakeable via ``-t``)."""
+    if not name or name.strip().lower() in ("user", "human", "cli", "system"):
+        return False
+    try:
+        from hermes_cli.profiles import profile_exists
+        return bool(profile_exists(name))
+    except Exception:
+        return False
+
+
+def _wake_assignee_agent(assignee: str, task_id: str, message: str) -> bool:
+    """Wake *assignee*'s agent session via ``hermes send -t`` (fire-and-forget).
+
+    Detached so a slow network can never stall the notification hook; the
+    subprocess resolves the bare profile name to the agent's DM wake. The
+    ``--task-id`` carry binds the wake to the task so intake scopes the
+    woken agent to it. Returns True when the send was launched.
+    """
+    from hermes_cli._subprocess_compat import spawn_detached
+
+    try:
+        proc = spawn_detached(
+            ["hermes", "send", "--task-id", task_id, "-t", assignee, message]
+        )
+    except (OSError, ValueError):
+        logger.exception(
+            "kanban notify task=%s assignee=%s agent wake failed",
+            task_id, assignee,
+        )
+        return False
+    if proc is None:
+        logger.warning(
+            "kanban notify task=%s assignee=%s agent wake failed to spawn",
+            task_id, assignee,
+        )
+        return False
+    logger.info(
+        "kanban notify task=%s status change woke assignee=%s adapter=agent_wake result=launched",
+        task_id, assignee,
+    )
+    return True
+
+
 def _resolve_worker_session(task: Any) -> Optional[tuple[Path, str]]:
     """Resolve the task's live worker session as ``(profile_home, session_id)``.
 
@@ -2009,6 +2053,17 @@ def _deliver_kanban_notification(
         )
 
     if not (origin and origin.get("platform") and origin.get("chat_id")):
+        # Chatless / CLI-created task — no origin thread to honor. Wake the
+        # ASSIGNEE agent directly (``-t``) when the assignee is a real
+        # profile, instead of falling through to home-channel / session
+        # delivery (Evan 2026-11-30, routed via Gopher). The worker-session
+        # wake above runs first; this is the agent-level wake for tasks with
+        # no live bound worker session.
+        if not worker_woken:
+            assignee = str(getattr(task, "assignee", "") or "").strip()
+            if assignee and _assignee_is_agent_profile(assignee):
+                if _wake_assignee_agent(assignee, task_id, human_msg):
+                    return
         try:
             _enqueue_kanban_session_notice(task, human_msg)
         except Exception:

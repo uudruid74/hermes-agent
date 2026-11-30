@@ -333,29 +333,37 @@ class TestDispatchTickOutcome:
 
 
 class TestNoFalseEvents:
-    def test_spawn_path_records_no_wake_event(self, board_env, monkeypatch):
-        """Ruling #7: an origin-less task takes the spawn fallback — the tick
-        must never stamp a wake_fired event for it. A spawn is not a wake;
-        its outcome rides the spawn path, not the wake ledger."""
+    def test_chatless_task_wakes_and_stamps_wake_event(self, board_env, monkeypatch):
+        """Ruling #7 superseded (Evan 2026-11-30): an origin-less/CLI-created
+        task wakes the assignee agent — the tick stamps ``wake_fired`` for it.
+        A chatless fallback to spawn (whose worker routes to the home channel)
+        is exactly the defect this fix removes."""
         from hermes_cli import kanban_db as kb
 
         conn = board_env
         tid = _create_claimed_task(conn, "spawn-me", board="topic-board")
         # NOTE: no _record_origin — origin-less by construction.
 
-        spawned = []
+        calls = _capture_launch(monkeypatch, launch=types.SimpleNamespace(pid=1))
         monkeypatch.setattr(
             kb,
             "_default_spawn",
-            lambda task, workspace, board=None: spawned.append(task.id) or 12345,
+            lambda *a, **k: pytest.fail("legacy spawn must not run for chatless tasks"),
         )
 
         kb.dispatch_once(conn)
 
-        assert spawned == [tid], "the origin-less task must take the spawn path"
-        assert _wake_events(conn, tid) == [], (
-            "the spawn path must never stamp a wake event"
-        )
+        # Two wakes fire for a chatless task: the status-change notification
+        # (🔄 → running) and the work-wake. Both target the assignee agent.
+        assert len(calls) == 2, f"expected two agent wakes, got {calls}"
+        work_wakes = [c for c in calls if c[-1] == f"work kanban task {tid}"]
+        status_wakes = [c for c in calls if c[-1] != f"work kanban task {tid}"]
+        assert len(work_wakes) == 1
+        assert len(status_wakes) == 1
+        argv = work_wakes[0]
+        i = argv.index("send")
+        assert argv[i + 1 : i + 5] == ["--task-id", tid, "-t", "test-worker"]
+        assert _wake_events(conn, tid), "chatless wake must stamp wake_fired"
 
     def test_launch_argv_carries_task_id_for_binding(self, board_env, monkeypatch):
         """The launched wake is bindable: ``--task-id <id>`` rides the argv

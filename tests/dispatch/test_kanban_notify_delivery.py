@@ -242,6 +242,52 @@ def _wire_notify(monkeypatch, *, human_result, wake_result=None, task=None):
     return rec
 
 
+def test_chatless_task_wakes_assignee_agent(notify_home, monkeypatch):
+    """A CLI-created/chatless task (no origin) wakes the assignee agent via
+    `-t` — never the home channel (Evan 2026-11-30)."""
+    rec = _wire_notify(monkeypatch, human_result={"success": True})
+    monkeypatch.setattr(kanban.kb, "get_origin_routing", lambda *_a: None)
+    woken: list[tuple] = []
+    monkeypatch.setattr(
+        kanban, "_assignee_is_agent_profile", lambda name: name == "zephyr"
+    )
+    monkeypatch.setattr(
+        kanban,
+        "_wake_assignee_agent",
+        lambda assignee, tid, msg: woken.append((assignee, tid, msg)) or True,
+    )
+
+    kanban._notify_kanban_status_change(
+        "t_notify", "running", title="Notify task"
+    )
+
+    assert woken == [("zephyr", "t_notify", "🔄 Notify task → running")]
+    assert rec["notices"] == [], "successful agent wake must skip the session notice"
+
+
+def test_chatless_task_without_agent_profile_keeps_session_notice(
+    notify_home, monkeypatch
+):
+    """No wakeable assignee (unassigned / human label) keeps the existing
+    session-notice fallback."""
+    rec = _wire_notify(monkeypatch, human_result={"success": True})
+    monkeypatch.setattr(kanban.kb, "get_origin_routing", lambda *_a: None)
+    monkeypatch.setattr(kanban, "_assignee_is_agent_profile", lambda name: False)
+    spawned: list[tuple] = []
+    monkeypatch.setattr(
+        kanban,
+        "_wake_assignee_agent",
+        lambda *a, **k: spawned.append(a) or True,
+    )
+
+    kanban._notify_kanban_status_change(
+        "t_notify", "running", title="Notify task"
+    )
+
+    assert spawned == []
+    assert len(rec["notices"]) == 1, rec["notices"]
+
+
 def _drain(profile_home, session_id="creator-session"):
     db = SessionDB(db_path=profile_home / "state.db")
     try:
