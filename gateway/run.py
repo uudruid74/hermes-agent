@@ -21862,6 +21862,60 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanStartupSyncMixin, Ga
         is not a transactional boundary: a process crash after adapter
         acceptance can still cause durable at-least-once replay.
         """
+        # Watch-pattern hits are context-only signals (a background process
+        # matched a pattern while the agent was idle). Injecting them as a
+        # synthetic message event starts an autonomous turn — including right
+        # after the user stopped the agent. Stage them as one-shot sidecar
+        # notes instead: they ride the next genuine user turn as context and
+        # never trigger a turn on their own (Evan, 2026-11-30).
+        if str(evt.get("type") or "") == "watch_match":
+            try:
+                from gateway.session import build_session_key
+
+                source = self._build_process_event_source(evt)
+                if not source:
+                    return None
+                platform_name = (
+                    source.platform.value
+                    if hasattr(source.platform, "value")
+                    else str(source.platform)
+                )
+                adapter = None
+                for p, a in self.adapters.items():
+                    if p.value == platform_name:
+                        adapter = a
+                        break
+                if not adapter:
+                    return None
+                _cfg_extra = getattr(getattr(adapter, "config", None), "extra", {}) or {}
+                session_key = build_session_key(
+                    source,
+                    group_sessions_per_user=_cfg_extra.get("group_sessions_per_user", True),
+                    thread_sessions_per_user=_cfg_extra.get("thread_sessions_per_user", False),
+                )
+                if session_key:
+                    staged = []
+                    state = self._peek_session_state(session_key)
+                    if state is not None:
+                        conv = getattr(state, "conversation", None)
+                        prev = getattr(conv, "sidecar_notes", None) if conv is not None else None
+                        if isinstance(prev, list):
+                            staged = list(prev)
+                    staged.append(synth_text)
+                    self._set_pending_turn_sidecar_notes(session_key, staged)
+                    logger.info(
+                        "Watch pattern notification — staged as context-only note for %s chat=%s thread=%s (no autonomous turn)",
+                        platform_name,
+                        source.chat_id,
+                        source.thread_id,
+                    )
+                    return True
+            except Exception as e:
+                logger.error(
+                    "Watch notification staging error (%s); falling back to injection: %s",
+                    evt.get("type"),
+                    e,
+                )
         source = self._build_process_event_source(evt)
         if not source:
             # API-server-originated sessions bind a RAW session key (the
