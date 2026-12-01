@@ -14357,6 +14357,33 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanStartupSyncMixin, Ga
             return await self._handle_goal_command(event)
         return "Agent is running — use /goal status / pause / clear / wait mid-run, or /stop before setting a new goal."
 
+    @staticmethod
+    def _translate_inbound_mentions(event):
+        """Phase 2 inbound stamp (t_4aacbaac step 2).
+
+        Replace wire handles with canonical profile names in inbound event text
+        so the session DB records local profile names — never Telegram handles
+        (Evan 2026-12-01: "This is the format that should be recorded in the
+        session database, local names, not telegram names"). Runs BEFORE
+        session persistence and before the model sees the text. Returns the
+        original event when no registered handle is present or translation is
+        unavailable; never raises.
+        """
+        text = getattr(event, "text", None)
+        if not text:
+            return event
+        try:
+            from gateway.mention_aliases import load_registry
+
+            canonical = load_registry().to_canonical(text)
+        except Exception:
+            logger.warning("inbound mention translation failed; using raw text", exc_info=True)
+            return event
+        if canonical == text:
+            return event
+        return dataclasses.replace(event, text=canonical)
+
+
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
         """
         Handle an incoming message from any platform.
@@ -14471,6 +14498,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanStartupSyncMixin, Ga
                     break
                 if _action == "allow":
                     break
+
+        # Phase 2 inbound stamp (t_4aacbaac step 2): canonicalize wire handles
+        # to profile names in the event text BEFORE session persistence and
+        # before the model sees it — the session DB records local names, never
+        # Telegram handles (Evan 2026-12-01). The mention-wake scan (step 4)
+        # operates on this canonical text.
+        event = self._translate_inbound_mentions(event)
+        source = event.source
 
         if is_internal:
             pass
