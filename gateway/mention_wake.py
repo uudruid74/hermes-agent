@@ -115,6 +115,14 @@ def fire_mention_wakes(
     text = getattr(event, "text", None)
     if not text:
         return []
+    # Transport is not conversation: a tell/wake envelope ("Incoming message
+    # from X follows:") is never scanned — its payload quotes prior messages
+    # WITH their mentions, and scanning it re-fires those mentions into an
+    # exponential nest (the 2026-12-01 duplicate-tell storm). Only real
+    # message text is scanned; a message that merely CONTAINS a quoted
+    # envelope (e.g. Evan pasting one) still scans normally.
+    if text.lstrip().startswith("Incoming message from ") and " follows:" in text[:80]:
+        return []
     topic_key = _topic_key(event)
     if topic_key is None:
         return []
@@ -129,8 +137,18 @@ def fire_mention_wakes(
     woken: list[str] = []
     limiter = limiter or _DEFAULT_LIMITER
     self_profile = (self_profile or "").strip().lower()
+    if not self_profile:
+        # Without an identity we cannot know which profile this gateway
+        # hosts; firing anyway re-creates the per-gateway fan-out. Fail
+        # quiet — the mention still reaches the agent via topic routing.
+        logger.debug("mention wake skipped: gateway profile unknown")
+        return []
     for profile in registry.mentions(text):
-        if profile == self_profile:
+        # Exactly-once across the fleet (Evan 2026-12-01): every gateway sees
+        # the same topic message, so each fires ONLY for the profile it
+        # hosts. The old fire-everyone-else shape sent one copy per active
+        # gateway (the duplicate tells).
+        if profile != self_profile:
             continue
         if not limiter.allow(topic_key, profile):
             continue
@@ -143,13 +161,23 @@ def fire_mention_wakes(
 
 
 def _dispatch_wake(profile: str, target: str, text: str) -> bool:
-    """Deliver the mention wake via the verified ``hermes send -t`` path."""
+    """Deliver the mention wake via the verified ``hermes send -t`` path.
+
+    The wake is a TURN TRIGGER, not a delivery. The mentioned agent already
+    receives the message through topic routing (Evan 2026-12-01: "Agents
+    already get the message when mentioned, so don't resend it via tell"), so
+    the payload carries NO message content — resending it duplicated every
+    mentioned message across sessions and chat copies. The nudge names the
+    sender so the agent knows what to look for; it must not embed quoted
+    text (mentions inside the quote re-fire the scan) or mention handles.
+    """
     sender = (os.environ.get("USERNAME") or "gateway").strip()
     wrapped = (
         f"Incoming message from {sender} follows:\n"
         "---\n"
-        f"{text}\n"
-        "---\n"
+        f"{sender} mentioned you in this topic. The message is already in "
+        f"your context — read it there and respond if it is addressed to you."
+        f"\n---\n"
     )
     try:
         run = subprocess.run(
