@@ -121,3 +121,60 @@ class TestListenSuccess:
         db.close()
         assert row is not None
         assert row[0] == "neo"
+
+
+class TestListenTrackingRow:
+    """Finding 1 (Zephyr review): ``set_session(listen=...)`` must create the
+    ``listen_state`` row via ``start_for_current_session()``; a DM/CLI session
+    reports "NO tracking" explicitly and creates nothing."""
+
+    @pytest.fixture(autouse=True)
+    def _registry(self):
+        with patch("gateway.mention_aliases.load_registry", return_value=REGISTRY):
+            yield
+
+    def test_creates_listen_state_row_when_topic_env(self, isolated_home, monkeypatch):
+        monkeypatch.setenv(
+            "HERMES_KANBAN_DB", str(isolated_home / "kanban" / "kanban.db")
+        )
+        monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
+        monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "-1001234567890")
+        monkeypatch.setenv("HERMES_SESSION_THREAD_ID", "6")
+        monkeypatch.setattr(
+            "tools.set_session_tool._post_to_session_chat", lambda agent, msg: None
+        )
+        out = json.loads(set_session_tool(_FakeAgent(), listen="@gopher review this"))
+        text = json.dumps(out)
+        assert "tracking started" in text
+        assert "AIC=neo" in text
+        db = _board_db(isolated_home)
+        row = db.execute(
+            "SELECT topic_key, aic, expected, status FROM listen_state "
+            "WHERE status='active'"
+        ).fetchone()
+        db.close()
+        assert row is not None
+        assert row[0] == "telegram:-1001234567890:6"
+        assert row[1] == "neo"
+        assert json.loads(row[2]) == ["gopher"]
+
+    def test_no_tracking_reported_on_dm_cli(self, isolated_home, monkeypatch):
+        monkeypatch.setenv(
+            "HERMES_KANBAN_DB", str(isolated_home / "kanban" / "kanban.db")
+        )
+        monkeypatch.setattr(
+            "tools.set_session_tool._post_to_session_chat", lambda agent, msg: None
+        )
+        out = json.loads(set_session_tool(_FakeAgent(), listen="@gopher hi"))
+        assert "NO tracking" in json.dumps(out)
+        db = _board_db(isolated_home)
+        table = db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='listen_state'"
+        ).fetchone()
+        count = (
+            db.execute("SELECT COUNT(*) FROM listen_state").fetchone()[0]
+            if table
+            else 0
+        )
+        db.close()
+        assert count == 0
