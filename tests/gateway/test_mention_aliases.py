@@ -94,6 +94,13 @@ class TestToCanonical:
             == "neo and zephyr and wintermute"
         )
 
+    def test_profile_mention_at_sign_normalized(self, registry):
+        # '@Gopher' (Telegram-style profile mention) canonicalizes to the bare
+        # profile name so the session DB records local names.
+        assert registry.to_canonical("@Gopher") == "gopher"
+        assert registry.to_canonical("@gopher is on it") == "gopher is on it"
+        assert registry.mentions("@Gopher") == ["gopher"]
+
     def test_no_cross_contamination_between_handles(self, registry):
         # 'neodaxbot' must not partially rewrite inside 'neodaxbot' itself when
         # another handle shares a prefix; each replace is whole-word exact.

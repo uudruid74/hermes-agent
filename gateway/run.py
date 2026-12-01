@@ -14577,6 +14577,22 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanStartupSyncMixin, Ga
                     pairing_store._record_rate_limit(platform_name, source.user_id)
             return None
         
+        # Mention wake (phase 2, t_4aacbaac step 4): real, authorized group/
+        # topic message text that names other agents fires topic-anchored
+        # wakes (mention ≡ tell). Runs after auth so unauthorized senders
+        # cannot trigger wakes; internal events and channel-context/backfill
+        # are never scanned (real message text only).
+        if not is_internal:
+            try:
+                from gateway.mention_wake import fire_mention_wakes
+
+                fire_mention_wakes(
+                    event,
+                    self_profile=getattr(source, "profile", None),
+                )
+            except Exception:
+                logger.debug("mention wake scan failed", exc_info=True)
+
         # Intercept messages that are responses to a pending /update prompt.
         # The update process (detached) wrote .update_prompt.json; the watcher
         # forwarded it to the user; now the user's reply goes back via

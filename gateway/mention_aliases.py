@@ -154,11 +154,19 @@ class AliasRegistry:
     # -- matching -------------------------------------------------------
 
     def _build_canonical_re(self) -> Optional[re.Pattern]:
-        handles = sorted(self.handle_to_profile, key=len, reverse=True)
-        if not handles:
+        # One alternation over handles AND profile names, longest first. The
+        # optional leading '@' covers Telegram-style profile mentions
+        # ('@Gopher'); handles carry their own optional '@'. Whole-word
+        # boundaries on both sides.
+        tokens = sorted(
+            set(self.handle_to_profile) | set(self.profile_to_handle),
+            key=len,
+            reverse=True,
+        )
+        if not tokens:
             return None
-        alt = "|".join(_escape_regex(h) for h in handles)
-        return re.compile(rf"(?<![\w@])(?:@)?({alt})(?!\w)", re.IGNORECASE)
+        alt = "|".join(_escape_regex(t) for t in tokens)
+        return re.compile(rf"(?<![\w])(?:@)?({alt})(?!\w)", re.IGNORECASE)
 
     def _build_platform_re(self) -> Optional[re.Pattern]:
         profiles = sorted(self.profile_to_handle, key=len, reverse=True)
@@ -173,16 +181,21 @@ class AliasRegistry:
         """Translate wire handles → canonical profile names in ``text``.
 
         Replaces every whole-word handle (optional leading ``@``,
-        case-insensitive) with its profile name. Anything unregistered passes
-        through untouched.
+        case-insensitive) with its profile name, and normalizes bare
+        ``@Profile`` mentions to the bare profile name. Anything unregistered
+        passes through untouched.
         """
         if not text or self._canonical_re is None:
             return text
 
         def _repl(m: re.Match) -> str:
-            handle = m.group(1).lower()
-            prof = self.handle_to_profile.get(handle)
-            return prof if prof else m.group(0)
+            token = m.group(1).lower()
+            prof = self.handle_to_profile.get(token)
+            if prof:
+                return prof
+            if token in self.profile_to_handle:
+                return token
+            return m.group(0)
 
         return self._canonical_re.sub(_repl, text)
 
