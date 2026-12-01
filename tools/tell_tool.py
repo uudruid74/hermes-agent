@@ -6,6 +6,13 @@ is expanded to the agent's home channel (see send_cmd.py
 `_resolve_agent_wake_target`). A caller may instead provide a full session id,
 which is routed through the existing ``profile:cli:session_id`` target.
 
+Topic anchoring (Evan 2026-12-01: "when it originates from a topic, it stays
+in the topic rather than routing to DMs"): when the sending session is bound
+to a shared chat (group / supergroup / channel) or a topic thread, the wake
+targets the SAME chat/thread under the target profile instead of the home
+channel — the conversation stays where it is happening. Private-DM and
+chatless (CLI / cron / scratch) origins keep the bare-profile home wake.
+
 One ``-t`` call does the whole job (Evan's one-call rule): it injects the
 message as a user turn so the target agent wakes, and posts the visible copy
 down the ``-u`` path internally.
@@ -112,6 +119,55 @@ def _record_undelivered(
         logger.error("failed to write undelivered wake record %s: %s", path, exc)
         return f"<failed to write undelivered record: {exc}>"
     return str(path)
+
+def _origin_topic_wake_target(
+    target_profile: str, origin_session_id: str
+) -> str | None:
+    """Wake target that keeps a tell inside the conversation it came from.
+
+    Topic anchoring (Evan 2026-12-01): "Fix 'tell' command so when it
+    originates from a topic, it stays in the topic rather than routing to
+    DMs." The origin session's chat binding is resolved from its profile's
+    state.db (the same resolver the named-session path uses); when that chat
+    is shared (group / supergroup / channel) or carries a topic thread, the
+    target profile is woken IN that chat/thread — and the mandatory visible
+    copy follows, because ``_wake_copy_target`` posts every non-cli wake to
+    the chat it names.
+
+    Returns ``None`` for private-DM, chatless, or unresolvable origins so the
+    caller keeps the bare-profile home wake — never fabricates a chat
+    (agent-wake-routing rule 2).
+    """
+    origin_session_id = (origin_session_id or "").strip()
+    if not origin_session_id or not target_profile:
+        return None
+    try:
+        from hermes_cli.kanban import _acting_session_identity, _resolve_session_chat
+        from hermes_cli.profiles import get_active_profile_name
+
+        identity = _acting_session_identity()
+        origin_profile = str(identity.get("HERMES_SESSION_PROFILE") or "").strip()
+        if not origin_profile:
+            origin_profile = str(get_active_profile_name() or "").strip()
+        if not origin_profile:
+            return None
+        chat = _resolve_session_chat(origin_profile, origin_session_id)
+    except (ImportError, ValueError, OSError):
+        return None
+    if not chat:
+        return None
+    platform, chat_id, chat_type, thread_id = chat
+    shared = str(chat_type or "").strip().lower() in (
+        "group",
+        "supergroup",
+        "channel",
+    )
+    if not shared and not str(thread_id or "").strip():
+        return None
+    target = f"{target_profile}:{platform}:{chat_id}"
+    if thread_id:
+        target = f"{target}:{thread_id}"
+    return target
 
 
 def _send_once(agent: str, target: str, wrapped: str, *, env=None) -> dict:
@@ -232,6 +288,16 @@ def tell_tool(
             target = session_wake_target(agent, target_session_id) or agent
         except (ImportError, ValueError, OSError):
             target = agent
+    else:
+        # Topic anchoring (Evan 2026-12-01): "when it originates from a topic,
+        # it stays in the topic rather than routing to DMs." Both the plain
+        # default and the anchor form (session_id == own, target cleared
+        # above) route the wake into the sender's shared chat/topic for the
+        # target profile; private-DM and chatless origins keep the
+        # bare-profile home wake.
+        topic_target = _origin_topic_wake_target(agent, reply_session_id)
+        if topic_target:
+            target = topic_target
     # VERIFIED delivery (Evan 2026-11-18: "fallbacks are evil" / "dropped is
     # never success"): `hermes send -t` does both halves — the from-user wake
     # into the target and the visible `-u` copy. We WAIT for the real outcome
@@ -302,9 +368,11 @@ def tell_tool(
 TELL_SCHEMA = {
     "name": "tell",
     "description": (
-        "Send a wrapped message to another Hermes agent profile. By default this wakes its "
-        "Telegram DM session; session_id targets one full session directly (resolved at use "
-        "time: a stale id rolls forward to its live successor). Replies are ALWAYS routed "
+        "Send a wrapped message to another Hermes agent profile. By default the wake stays "
+        "where the conversation is: a tell sent from a topic or group chat delivers into the "
+        "target's session in that same chat/thread. Private-DM or chatless origins wake the "
+        "agent's home channel instead. session_id targets one full session directly (resolved "
+        "at use time: a stale id rolls forward to its live successor). Replies are ALWAYS routed "
         "back into the sender's session — the message names the session id to use. Passing "
         "your OWN session id as session_id is the anchor form (it only names the reply "
         "target). Every tell is also posted as a visible message in the target's chat."
