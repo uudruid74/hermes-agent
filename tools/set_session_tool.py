@@ -289,8 +289,15 @@ def _send_params_system_message(agent, params: dict) -> None:
 
         platform_name = get_session_env("HERMES_SESSION_PLATFORM", "").strip()
         chat_id = get_session_env("HERMES_SESSION_CHAT_ID", "").strip()
+        # Topic anchoring (Evan 2026-12-01: "your session notes are appearing
+        # in general instead of here — let's keep those in the current
+        # session"): the echo follows the session's thread when the env
+        # carries one. Without it the send posted to the chat ROOT (General),
+        # not the topic the session lives in.
+        thread_id = get_session_env("HERMES_SESSION_THREAD_ID", "").strip()
         if not platform_name or not chat_id:
             return
+        send_metadata = {"thread_id": thread_id} if thread_id else None
 
         runner = _gateway_runner_ref()
         if runner is None:
@@ -318,13 +325,14 @@ def _send_params_system_message(agent, params: dict) -> None:
             loop = getattr(runner, "_gateway_loop", None)
         if loop is not None and not loop.is_closed():
             safe_schedule_threadsafe(
-                adapter.send(chat_id, msg), loop, logger=None,
+                adapter.send(chat_id, msg, metadata=send_metadata), loop,
+                logger=None,
                 log_message="set_session params system message failed",
             )
         else:
             from model_tools import _run_async
 
-            _run_async(adapter.send(chat_id, msg))
+            _run_async(adapter.send(chat_id, msg, metadata=send_metadata))
     except Exception:
         pass
 

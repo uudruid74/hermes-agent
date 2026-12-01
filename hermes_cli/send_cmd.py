@@ -175,6 +175,33 @@ def _profile_home_channel_target(profile: str) -> str:
     return target
 
 
+def _env_topic_wake_target(profile: str) -> Optional[str]:
+    """Topic anchor from the sender's session env (Evan 2026-12-01).
+
+    "Headless (no session topic available in environment) still defaults to
+    DM. Remember the agent can run the CLI from a topic, so we test the env
+    variable to see if a topic exists in the sender session." When
+    ``hermes send`` runs inside a session that carries
+    ``HERMES_SESSION_PLATFORM/CHAT_ID/THREAD_ID``, the bare-profile wake
+    stays in that chat/topic instead of expanding to the hardcoded DM.
+    A shared chat with no thread still anchors (channel-wide). A private-DM
+    or env-less (cron, scripts) origin returns ``None`` — the documented
+    bare-profile DM default is unchanged there.
+    """
+    platform = (os.environ.get("HERMES_SESSION_PLATFORM") or "").strip().lower()
+    chat_id = (os.environ.get("HERMES_SESSION_CHAT_ID") or "").strip()
+    thread_id = (os.environ.get("HERMES_SESSION_THREAD_ID") or "").strip()
+    if not platform or not chat_id:
+        return None
+    shared = chat_id.startswith("-") or platform in ("discord", "slack")
+    if not shared and not thread_id:
+        return None
+    target = f"{profile}:{platform}:{chat_id}"
+    if thread_id:
+        target = f"{target}:{thread_id}"
+    return target
+
+
 def _resolve_agent_wake_target(user_flag: str) -> str:
     """Expand a bare profile name passed to ``-t`` into a profile-qualified
     wake target (agent wake).
@@ -194,6 +221,12 @@ def _resolve_agent_wake_target(user_flag: str) -> str:
     from hermes_cli.profiles import profile_exists
 
     if profile_exists(clean):
+        # Session-env topic anchor (Evan 2026-12-01): a CLI send run from
+        # inside a topic session stays in that topic; only headless origins
+        # (no session env) expand to the bare-profile DM.
+        env_target = _env_topic_wake_target(clean)
+        if env_target:
+            return env_target
         return f"{clean}:telegram:{_AGENT_DM_CHAT_ID}"
     return clean
 
