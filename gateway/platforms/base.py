@@ -4973,6 +4973,17 @@ class BasePlatformAdapter(ABC):
         except Exception as e:
             logger.warning("[%s] %s hook failed: %s", self.name, hook_name, e)
 
+        # Phase 2 listen reply marking (t_4aacbaac step 6): every completed
+        # agent turn in a shared chat counts as that profile replying to an
+        # active listen (completion keys on on_processing_complete).
+        if hook_name == "on_processing_complete" and args:
+            try:
+                from gateway.listen import maybe_process_complete
+
+                maybe_process_complete(args[0])
+            except Exception:
+                logger.debug("listen reply marking failed", exc_info=True)
+
     @staticmethod
     def _is_retryable_error(error: Optional[str]) -> bool:
         """Return True if the error string looks like a transient network failure."""
