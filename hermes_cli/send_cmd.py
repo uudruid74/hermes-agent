@@ -231,6 +231,32 @@ def _resolve_agent_wake_target(user_flag: str) -> str:
     return clean
 
 
+def _same_topic_wake(wake_target: str) -> bool:
+    """H7 (Evan 2026-12-01): skip the visible copy when the wake targets the
+    same shared chat/topic the calling session lives in — the user already
+    sees the traffic there. Cross-chat and DM-touching deliveries keep the
+    copy (visibility doctrine intact).
+    """
+    platform = (os.environ.get("HERMES_SESSION_PLATFORM") or "").strip().lower()
+    chat_id = (os.environ.get("HERMES_SESSION_CHAT_ID") or "").strip()
+    thread_id = (os.environ.get("HERMES_SESSION_THREAD_ID") or "").strip()
+    if not platform or not chat_id:
+        return False
+    parts = wake_target.strip().split(":")
+    if len(parts) < 3:
+        return False
+    tplat = parts[1].strip().lower()
+    tchat = parts[2].strip()
+    tthread = ":".join(parts[3:]).strip() if len(parts) > 3 else ""
+    shared = tchat.startswith("-") or tplat in ("discord", "slack")
+    if not shared and not tthread:
+        return False
+    origin_shared = chat_id.startswith("-") or platform in ("discord", "slack")
+    if not origin_shared and not thread_id:
+        return False
+    return tplat == platform and tchat == chat_id and tthread == (thread_id or "")
+
+
 def _wake_copy_target(wake_target: str) -> Optional[str]:
     """Delivery target for the mandatory ``-u`` copy of a ``-t`` wake.
 
@@ -680,6 +706,10 @@ def cmd_send(args: argparse.Namespace) -> None:
     # the sender; later attempts set HERMES_SEND_SKIP_COPY so the mandatory
     # visible copy is posted once, not once per attempt.
     skip_visible_copy = os.environ.get("HERMES_SEND_SKIP_COPY") == "1"
+    # H7 (Evan 2026-12-01): same-topic wakes need no visible copy — the user
+    # already sees the traffic in the topic. Cross-chat/DM keep the copy.
+    if not skip_visible_copy and wake_raw:
+        skip_visible_copy = _same_topic_wake(wake_raw)
     if wake_raw and not skip_visible_copy:
         try:
             copy_target = _wake_copy_target(wake_raw)
