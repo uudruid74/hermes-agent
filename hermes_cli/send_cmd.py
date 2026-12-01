@@ -231,6 +231,30 @@ def _resolve_agent_wake_target(user_flag: str) -> str:
     return clean
 
 
+def _redact_send_payload(text: str) -> str:
+    """Scrub secret-shaped content from a ``hermes send`` payload before it
+    leaves this process.
+
+    The gateway's redaction pipeline ("Secret redaction: ENABLED") only
+    covers agent-generated outbound text (final responses, status callbacks).
+    CLI-injected payloads — the ``-t`` wake and its mandatory ``-u`` visible
+    copy, plus plain ``-u`` delivery — travel verbatim to the platform /
+    target session. Completion notices (run-notify: "run-notify finished:
+    `$cmd` exited $rc …") carry command text that can embed bearer tokens or
+    passwords in CLI args, so the payload must be scrubbed at THIS boundary,
+    the single choke point every ``hermes send`` shape passes through.
+
+    Uses the same authoritative ``agent.redact.redact_sensitive_text`` as the
+    gateway outbound path with ``force=True`` — honors redaction even when
+    ``security.redact_secrets`` is off, so egress never returns raw secrets.
+    If the redactor itself fails, the exception surfaces: sending fails
+    loudly rather than leaking the payload unredacted.
+    """
+    from agent.redact import redact_sensitive_text
+
+    return redact_sensitive_text(str(text or ""), force=True)
+
+
 def _same_topic_wake(wake_target: str) -> bool:
     """H7 (Evan 2026-12-01): skip the visible copy when the wake targets the
     same shared chat/topic the calling session lives in — the user already
@@ -686,6 +710,15 @@ def cmd_send(args: argparse.Namespace) -> None:
     subject = getattr(args, "subject", None)
     if subject:
         message = f"{subject}\n\n{message.lstrip()}"
+
+    # Secret redaction at the egress choke point (t_57b6fafb): the -t wake,
+    # its mandatory -u visible copy, and plain -u delivery all derive from
+    # `message`. Scrub secret-shaped content once here so no payload leaves
+    # this process with raw credentials (bearer tokens, passwords in CLI
+    # args) — completion notices like run-notify's "`$cmd` exited $rc" are
+    # the documented carrier. force=True honors redaction even when
+    # security.redact_secrets is off (gateway-parity).
+    message = _redact_send_payload(message)
 
     # Wake carry (t_a8031c32 gap 1): a `-t` wake may name the kanban task it
     # dispatches work for. The delivery binds it to the target session

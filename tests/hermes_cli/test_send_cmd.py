@@ -612,3 +612,137 @@ def test_t_copy_is_skipped_on_tell_retry_attempt(fake_tool, monkeypatch):
     }]
 
 
+# ---------------------------------------------------------------------------
+# Secret redaction at the egress choke point (t_57b6fafb)
+# ---------------------------------------------------------------------------
+
+_SECRET = "abc123randomopaquetokenvalue999"
+_SECRET_PAYLOAD = (
+    f"run-notify finished: `printenv MY_SERVICE_TOKEN={_SECRET}` exited 0. "
+    "Full output: /tmp/run-notify-1.log"
+)
+
+
+def test_t_wake_payload_redacts_secrets_before_injection(fake_tool, monkeypatch):
+    """The -t wake payload is scrubbed before injection: a run-notify-style
+    completion notice carrying a secret in the command text must not deliver
+    the raw secret to the target session (port of the removed
+    test_autonomous_completion_redacts_real_command_and_output_secrets to the
+    live hermes send path)."""
+    import hermes_cli.profiles
+
+    from hermes_cli import _subprocess_compat
+
+    monkeypatch.setattr(send_cmd, "_load_hermes_env", lambda: None)
+    monkeypatch.setattr(hermes_cli.profiles, "profile_exists", lambda name: False)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr(
+        _subprocess_compat, "spawn_detached", lambda argv, **_kw: object()
+    )
+
+    args = _parse(["-t", "zephyr:telegram:123", _SECRET_PAYLOAD])
+    with pytest.raises(SystemExit) as exc:
+        send_cmd.cmd_send(args)
+
+    assert exc.value.code == 0
+    delivered = fake_tool.calls[0]["message"]
+    assert _SECRET not in delivered
+    assert "MY_SERVICE_TOKEN=" in delivered
+    # The wake still injects as a user turn — redaction masks, never drops.
+    assert fake_tool.calls[0]["internal"] is True
+
+
+def test_u_delivery_payload_redacts_secrets(fake_tool, monkeypatch):
+    """Plain -u system→user delivery is scrubbed too — the visible copy and
+    script posts share the same payload source."""
+    from hermes_cli import _subprocess_compat
+
+    monkeypatch.setattr(send_cmd, "_load_hermes_env", lambda: None)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    copies = []
+    monkeypatch.setattr(
+        _subprocess_compat,
+        "spawn_detached",
+        lambda argv, **_kw: copies.append(list(argv)) or object(),
+    )
+
+    args = _parse(["-u", "telegram:123", _SECRET_PAYLOAD])
+    with pytest.raises(SystemExit) as exc:
+        send_cmd.cmd_send(args)
+
+    assert exc.value.code == 0
+    delivered = fake_tool.calls[0]["message"]
+    assert _SECRET not in delivered
+    assert "MY_SERVICE_TOKEN=" in delivered
+    assert copies == []
+
+
+def test_t_visible_copy_payload_is_redacted(fake_tool, monkeypatch):
+    """The mandatory -u visible copy of a -t wake carries the redacted payload,
+    never the raw secret."""
+    import hermes_cli.profiles
+
+    from hermes_cli import _subprocess_compat
+
+    monkeypatch.setattr(send_cmd, "_load_hermes_env", lambda: None)
+    monkeypatch.setattr(hermes_cli.profiles, "profile_exists", lambda name: False)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    copies = []
+    monkeypatch.setattr(
+        _subprocess_compat,
+        "spawn_detached",
+        lambda argv, **_kw: copies.append(list(argv)) or object(),
+    )
+
+    args = _parse(["-t", "zephyr:telegram:123", _SECRET_PAYLOAD])
+    with pytest.raises(SystemExit) as exc:
+        send_cmd.cmd_send(args)
+
+    assert exc.value.code == 0
+    assert len(copies) == 1
+    copy_message = copies[0][-1]
+    assert _SECRET not in copy_message
+    assert "MY_SERVICE_TOKEN=" in copy_message
+
+
+# ---------------------------------------------------------------------------
+# Group-topic origin routing for wakes (t_57b6fafb)
+# ---------------------------------------------------------------------------
+
+
+def test_env_topic_wake_target_anchors_bare_profile_to_topic(monkeypatch):
+    """A bare-profile wake from inside a topic session stays in that topic
+    (Evan 2026-12-01) instead of expanding to the hardcoded DM."""
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
+    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "-1001234567890")
+    monkeypatch.setenv("HERMES_SESSION_THREAD_ID", "6")
+    assert (
+        send_cmd._env_topic_wake_target("gopher")
+        == "gopher:telegram:-1001234567890:6"
+    )
+
+
+def test_env_topic_wake_target_channel_wide_anchors_without_thread(monkeypatch):
+    """A shared chat with no thread still anchors channel-wide."""
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
+    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "-1001234567890")
+    monkeypatch.delenv("HERMES_SESSION_THREAD_ID", raising=False)
+    assert (
+        send_cmd._env_topic_wake_target("gopher")
+        == "gopher:telegram:-1001234567890"
+    )
+
+
+def test_env_topic_wake_target_headless_or_dm_returns_none(monkeypatch):
+    """Env-less (cron/scripts) and private-DM origins keep the documented DM
+    default — no topic anchor."""
+    monkeypatch.delenv("HERMES_SESSION_PLATFORM", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_CHAT_ID", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_THREAD_ID", raising=False)
+    assert send_cmd._env_topic_wake_target("gopher") is None
+
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
+    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "8900123006")
+    assert send_cmd._env_topic_wake_target("gopher") is None
+
+
