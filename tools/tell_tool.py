@@ -280,24 +280,31 @@ def tell_tool(
     # rolled forward to its live successor and delivered to its CHAT; a
     # chatless session keeps the cli: notice-queue shape; anything
     # unresolvable falls back to the bare profile (the target's DM).
-    target = agent
+    named_target = None
     if target_session_id:
         try:
             from hermes_cli.kanban_db import session_wake_target
 
-            target = session_wake_target(agent, target_session_id) or agent
+            named_target = session_wake_target(agent, target_session_id)
         except (ImportError, ValueError, OSError):
-            target = agent
+            named_target = None
+    # Topic anchoring (Evan 2026-12-01): "when it originates from a topic,
+    # it stays in the topic rather than routing to DMs. If a tell routes to
+    # a DM, we need to fix that first." The anchor WINS over the named
+    # session whenever the tell originates in a shared chat/topic: the
+    # healthy reply path (named id = the sender's own session) resolves to
+    # the same chat and is unaffected, while degraded pointers — a stale or
+    # dead named id, or one bound to another chat (the thread-4/DM hijack
+    # class) — no longer yank the wake out of the live conversation or drop
+    # it silently into a DM. Private-DM and chatless origins keep the
+    # named-session form, then the bare-profile home wake.
+    topic_target = _origin_topic_wake_target(agent, reply_session_id)
+    if topic_target:
+        target = topic_target
+    elif named_target:
+        target = named_target
     else:
-        # Topic anchoring (Evan 2026-12-01): "when it originates from a topic,
-        # it stays in the topic rather than routing to DMs." Both the plain
-        # default and the anchor form (session_id == own, target cleared
-        # above) route the wake into the sender's shared chat/topic for the
-        # target profile; private-DM and chatless origins keep the
-        # bare-profile home wake.
-        topic_target = _origin_topic_wake_target(agent, reply_session_id)
-        if topic_target:
-            target = topic_target
+        target = agent
     # VERIFIED delivery (Evan 2026-11-18: "fallbacks are evil" / "dropped is
     # never success"): `hermes send -t` does both halves — the from-user wake
     # into the target and the visible `-u` copy. We WAIT for the real outcome
