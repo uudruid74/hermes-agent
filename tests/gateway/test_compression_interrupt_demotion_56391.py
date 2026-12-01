@@ -149,7 +149,10 @@ class TestBusyHandlerDemotesInterruptForCompression:
 
         adapter._send_with_retry.assert_called_once()
         content = adapter._send_with_retry.call_args.kwargs.get("content", "")
-        assert "Compressing context" in content
+        # Pin the SEMANTICS of the demotion ack, not a phrase: it must say
+        # compression is in flight, that the message is queued, and offer
+        # /stop (wording drifted in d39bad0d5c; the contract did not).
+        assert "compression" in content.lower()
         assert "queued" in content.lower()
         assert "/stop" in content
         assert "Interrupting" not in content

@@ -315,6 +315,21 @@ def set_session_tool(
         else:
             board_slug = _current_board_slug()
             stored = _store_agent_in_charge(board_slug, agent_name)
+            # Create the listen_state row so reply tracking and the deadline
+            # can actually fire (Zephyr review finding 1: the row was never
+            # created, making the whole completion path dead code).
+            from gateway.listen import start_for_current_session
+
+            listen_id = start_for_current_session(
+                board_slug=board_slug, aic=agent_name, expected=list(mentioned)
+            )
+            if listen_id:
+                changes.append(f"listen: tracking started (listen_id {listen_id})")
+            else:
+                changes.append(
+                    "listen: NO tracking — session has no shared-chat topic "
+                    "(DM/CLI); replies cannot be tracked"
+                )
             changes.append(
                 f"listen: AIC={agent_name} on board '{board_slug}' "
                 f"(stored key {stored}); mentioned: {', '.join(mentioned)}"

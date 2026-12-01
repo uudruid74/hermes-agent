@@ -614,14 +614,26 @@ class TestTimestampPreservation:
 
         history = db.get_messages_as_conversation("s1")
         # Simulate a compression that keeps the last two turns verbatim and
-        # prepends a fresh summary message (no timestamp — falls back to now).
-        compressed = [{"role": "user", "content": "[summary]"}] + history[-2:]
+        # prepends a summary row. The summary uses the REAL payload marker so
+        # the seam clamp applies (74e9f0fe7f, 2026-10-20 injection contract):
+        # the summary sits exactly where verbatim history stops — just BEFORE
+        # the kept span — never stamped 'now', which would sort it after the
+        # tail and break id<->time order (Gopher 2026-10-19 seam bug).
+        compressed = [
+            {"role": "user", "content": "[CONTEXT WINDOW COMPRESSED] summary"}
+        ] + history[-2:]
         db.replace_messages("s1", compressed)
 
         raw = self._raw_timestamps(db, "s1")
         assert len(raw) == 3
-        assert raw[1:] == timestamps[-2:]
-        assert raw[0] > timestamps[-1]  # summary stamped with a current time
+        assert raw[1:] == timestamps[-2:]  # kept rows keep their real clocks
+        # Summary lands at the seam: strictly before the kept span, inside the
+        # neighbours' era, and duplicate-free (injection contract: original
+        # timestamps, in time order, no duplicates).
+        assert raw[0] < raw[1]
+        assert timestamps[0] < raw[0] < timestamps[-1]
+        assert raw == sorted(raw)
+        assert len(set(raw)) == len(raw)
 
 
 # =========================================================================

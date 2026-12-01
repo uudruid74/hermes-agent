@@ -11405,6 +11405,25 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanStartupSyncMixin, Ga
         except Exception:
             logger.debug("Failed to start gateway loop heartbeat", exc_info=True)
 
+        # Listen deadline sweeper (Zephyr review finding 2, 2026-12-01):
+        # finalize_expired() had no scheduler — the deadline path was dead
+        # code. Same best-effort shape as the heartbeat: a background task,
+        # cancelled with the rest on stop(), never able to abort startup.
+        try:
+            _existing_ls = getattr(self, "_listen_sweeper_task", None)
+            if _existing_ls is None or _existing_ls.done():
+                from gateway.listen import finalize_expired_forever
+
+                self._listen_sweeper_task = asyncio.create_task(
+                    finalize_expired_forever(interval_s=60.0)
+                )
+                _bg2 = getattr(self, "_background_tasks", None)
+                if _bg2 is not None:
+                    _bg2.add(self._listen_sweeper_task)
+                    self._listen_sweeper_task.add_done_callback(_bg2.discard)
+        except Exception:
+            logger.debug("Failed to start listen deadline sweeper", exc_info=True)
+
         # Emit gateway:startup hook
         hook_count = len(self.hooks.loaded_hooks)
         if hook_count:

@@ -294,7 +294,179 @@ def maybe_process_complete(event, profile: Optional[str] = None) -> Optional[str
         return None
     try:
         store = ListenStore()
+        # Per-message AIC wake (Evan H6): every message from a mentioned
+        # agent reaches the AIC as its own small wake — "<agent> replied to
+        # topic: <message>" — not a digest. AIC's own turns never wake
+        # (prof is only checked against the EXPECTED set).
+        try:
+            for row in store.active_for_topic(topic_key):
+                expected = json.loads(row["expected"])
+                if prof not in expected:
+                    continue
+                text = _latest_reply_text(prof, topic_key)
+                _wake_aic_for_reply(row, prof, text)
+        except Exception:
+            logger.debug("listen per-message wake failed", exc_info=True)
         return store.mark_reply(topic_key, prof)
     except Exception:
         logger.warning("listen reply marking failed", exc_info=True)
         return None
+
+
+# ---------------------------------------------------------------------------
+# Production wiring (2026-12-01, Zephyr review findings 1-3)
+# ---------------------------------------------------------------------------
+
+# Evan: the deadline is the quiet-topic backstop for agents that never reply.
+LISTEN_DEADLINE_SECONDS = 900  # 15 minutes
+
+_LISTEN_REPLY_PROMPT = (
+    "No action required unless a correction should be stated, which should "
+    "be done by mentioning the agent with @. Make no tool calls while "
+    "listening."
+)
+
+
+def topic_key_for_env() -> Optional[str]:
+    """Topic key for the CURRENT session, from gateway session env.
+
+    The listen command runs inside the caller's session; this is how it
+    learns which topic the tracking row belongs to (finding 1: the row was
+    never created, so reply tracking could never fire).
+    """
+    try:
+        from gateway.session_context import get_session_env
+    except Exception:  # pragma: no cover - stripped env
+        return None
+    platform = (get_session_env("HERMES_SESSION_PLATFORM", "") or "").strip()
+    chat_id = (get_session_env("HERMES_SESSION_CHAT_ID", "") or "").strip()
+    thread_id = (get_session_env("HERMES_SESSION_THREAD_ID", "") or "").strip()
+    if not platform or not chat_id:
+        return None
+    return f"{platform}:{chat_id}:{thread_id}"
+
+
+def start_for_current_session(
+    *,
+    board_slug: str,
+    aic: str,
+    expected: list[str],
+    deadline_seconds: int = LISTEN_DEADLINE_SECONDS,
+) -> Optional[str]:
+    """Create the listen_state row for the caller's current topic.
+
+    Returns the listen_id, or None when the session has no shared-chat topic
+    (DM/CLI) — a listen is a topic-scoped construct by definition.
+    """
+    topic_key = topic_key_for_env()
+    if not topic_key:
+        return None
+    deadline = int(time.time()) + int(deadline_seconds)
+    try:
+        return ListenStore().start(
+            board_slug=board_slug,
+            topic_key=topic_key,
+            aic=aic,
+            expected=list(expected),
+            deadline=deadline,
+        )
+    except Exception:
+        logger.warning("listen state creation failed", exc_info=True)
+        return None
+
+
+def _latest_reply_text(profile: str, topic_key: str) -> str:
+    """Best-effort: the agent's most recent reply text in this topic.
+
+    Per-message wakes carry the message itself (Evan H6: small messages beat
+    a digest), so read the last assistant turn out of the sender's own
+    session DB — the same cross-profile read the wake resolver already does.
+    """
+    parts = topic_key.split(":")
+    if len(parts) < 3:
+        return ""
+    chat_id = parts[1]
+    thread_id = ":".join(parts[2:]) if len(parts) > 2 else ""
+    try:
+        from hermes_cli.profiles import get_profile_dir
+
+        db_path = get_profile_dir(profile) / "state.db"
+        if not db_path.exists():
+            return ""
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            row = conn.execute(
+                "SELECT m.content FROM messages m JOIN sessions s ON s.id=m.session_id "
+                "WHERE s.chat_id=? AND (s.thread_id=? OR ?='') AND m.role='assistant' "
+                "ORDER BY m.id DESC LIMIT 1",
+                (chat_id, thread_id, thread_id),
+            ).fetchone()
+        finally:
+            conn.close()
+        return (row[0] or "").strip() if row else ""
+    except Exception:
+        logger.debug("listen reply text read failed", exc_info=True)
+        return ""
+
+
+def _wake_aic_for_reply(row, profile: str, text: str) -> bool:
+    """Per-message listen wake: '<agent> replied to topic: <message>'."""
+    body = text if text else "(reply posted in the topic)"
+    if len(body) > 1500:
+        body = body[:1500] + " …"
+    message = f"{profile} replied to topic:\n---\n{body}\n---\n{_LISTEN_REPLY_PROMPT}"
+    return _send_wake(row["topic_key"], row["aic"], message)
+
+
+def _send_wake(topic_key: str, aic: str, message: str) -> bool:
+    """Deliver a listen wake to ``aic`` inside ``topic_key``."""
+    parts = topic_key.split(":")
+    if len(parts) < 3:
+        return False
+    platform, chat_id = parts[0], parts[1]
+    thread_id = ":".join(parts[2:])
+    source = type(
+        "Source", (), {"platform": platform, "chat_id": chat_id, "thread_id": thread_id}
+    )()
+    target = _wake_target(aic, source)
+    if not target:
+        return False
+    try:
+        run = subprocess.run(
+            ["hermes", "send", "-t", target, "--json", message],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.warning("listen wake to %s failed: %s", aic, exc)
+        return False
+    if run.returncode != 0:
+        logger.warning(
+            "listen wake to %s failed (exit %d): %s",
+            aic,
+            run.returncode,
+            (run.stderr or run.stdout or "")[-300:],
+        )
+        return False
+    return True
+
+
+async def finalize_expired_forever(interval_s: float = 60.0) -> None:
+    """Deadline sweeper (finding 2: finalize_expired was dead code).
+
+    Runs for the gateway's lifetime; cancelled with the other background
+    tasks on stop.
+    """
+    import asyncio
+
+    while True:
+        try:
+            await asyncio.sleep(interval_s)
+            finalized = ListenStore().finalize_expired()
+            if finalized:
+                logger.info("listen deadline sweep finalized %d listen(s)", len(finalized))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("listen deadline sweep failed", exc_info=True)
