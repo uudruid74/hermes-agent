@@ -136,7 +136,7 @@ def test_opted_in_board_dispatch_wakes_topic(wake_env, monkeypatch):
     assert argv[i + 1 : i + 5] == [
         "--task-id", tid, "-t", "test-worker:telegram:-100123:42",
     ]
-    assert argv[i + 5] == f"work kanban task {tid}"
+    assert argv[i + 5] == f"work kanban task {tid}: wake-me"
     rows = _events(conn, tid, "wake_fired")
     assert len(rows) == 1, "wake_fired must be recorded on the claimed run"
     assert kb.get_task(conn, tid).status == "running"
@@ -205,8 +205,8 @@ def test_cli_created_task_wakes_assignee_agent(wake_env, monkeypatch):
     # (🔄 → running) and the work-wake ("work kanban task …"). Both target
     # the assignee agent — never the home channel.
     assert len(calls) == 2, f"expected two agent wakes, got {calls}"
-    work_wakes = [c for c in calls if c[-1] == f"work kanban task {tid}"]
-    status_wakes = [c for c in calls if c[-1] != f"work kanban task {tid}"]
+    work_wakes = [c for c in calls if c[-1].startswith(f"work kanban task {tid}")]
+    status_wakes = [c for c in calls if not c[-1].startswith(f"work kanban task {tid}")]
     assert len(work_wakes) == 1
     assert len(status_wakes) == 1
     for argv in work_wakes:

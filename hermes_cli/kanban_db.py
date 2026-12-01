@@ -10916,6 +10916,26 @@ def _retag_legacy_worker_sessions(workspaces_root_path: str) -> None:
 # ---------------------------------------------------------------------------
 # Wake dispatch — `hermes send -t` routing for opted-in boards (t_a8031c32)
 # ---------------------------------------------------------------------------
+
+
+def _wake_prompt_title(task: "Task") -> str:
+    """Human-readable title for a wake/worker prompt (Evan 2026-12-01).
+
+    "work kanban task t_770651ec" alone tells the reader nothing — the user
+    seeing the wake land in a chat needs the task's title. Kept short and
+    single-line (titles are free text; newlines are collapsed) so the
+    ``--task-id`` intake parsing and session labeling stay unaffected (the
+    task id remains the first token after "task", and ``HERMES_KANBAN_TASK``
+    binding uses the env var, not the prompt text).
+    """
+    title = " ".join((task.title or "").split())
+    if not title:
+        return task.id
+    if len(title) > 120:
+        title = title[:117] + "..."
+    return title
+
+
 # On a wake-routed board the dispatcher claims as usual but fires
 # `hermes send -t <target> --task-id <id> "work kanban task <id>"` into the
 # assignee's LIVE gateway session instead of spawning a short-lived CLI
@@ -11002,7 +11022,10 @@ def _make_wake_dispatch(
         spawn = fallback_spawn or _default_spawn
 
         def _launch_wake(target: str) -> Optional[int]:
-            prompt = f"work kanban task {task.id}"
+            # Evan 2026-12-01: the wake prompt must name the task TITLE, not
+            # just the id — "work kanban task t_770651ec" in a DM tells the
+            # user nothing about what they're looking at.
+            prompt = f"work kanban task {task.id}: {_wake_prompt_title(task)}"
             from hermes_cli._subprocess_compat import spawn_detached
 
             proc = spawn_detached(
@@ -11174,7 +11197,7 @@ def _default_spawn(
 
     profile_arg = normalize_profile_name(task.assignee)
 
-    prompt = f"work kanban task {task.id}"
+    prompt = f"work kanban task {task.id}: {_wake_prompt_title(task)}"
     env = dict(os.environ)
     # The dispatcher is detached from every conversation. Its worker must never
     # inherit routing mirrored by a previous gateway turn, even before the first
