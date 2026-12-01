@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+"""xfs-snapshot: Zero-cost XFS reflink snapshot CLI.
+
+Snapshots live at <root>/<label>/. A single index file at <root>/index maps
+label -> source directory. Nothing is ever written inside a snapshot
+directory, so a restore cannot carry metadata into the working tree.
+
+Creation time is read from the snapshot directory's own birth time -- never
+stored, so it cannot drift from the filesystem.
+
+Commands:
+  verify               Check if a path is on XFS and reflink works
+  create    <label>    Create a new snapshot of a directory
+  update    <label>    Fast rsync update of an existing snapshot
+  list                 List all snapshots (and flag any unindexed directory)
+  diff      <label>    Compare snapshot contents against their source
+  restore   <label>    Restore files from a snapshot back to their source
+  rm        <label>    Delete a snapshot
+  prune     [dir]      Keep only the 2 most recent snapshots per source path.
+
+Examples:
+  xfs-snapshot create my-backup --path /home/ekl/projects/my-project
+  xfs-snapshot update my-backup
+  xfs-snapshot diff my-backup --full
+  xfs-snapshot restore my-backup --dry-run
+  xfs-snapshot restore my-backup --file src/main.py --force
+  xfs-snapshot list
+"""
+
+import argparse
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+
+ROOT = Path(os.environ.get("XFS_SNAPSHOT_ROOT", "/home/ekl/.local/share/xfs-snapshots"))
+INDEX = ROOT / "index"
+
+
+# ── helpers ──────────────────────────────────────────────────────────────
+
+def _run(cmd: list[str], check: bool = True, **kwargs) -> subprocess.CompletedProcess:
+    """Run a command, raise on failure unless check=False."""
+    return subprocess.run(cmd, capture_output=True, text=True, **kwargs, check=check)
+
+
+def _is_xfs(path: Path) -> bool:
+    """Return True if *path* resides on an XFS filesystem."""
+    try:
+        out = _run(["stat", "-f", "-c", "%T", str(path)], check=False)
+        return out.stdout.strip() == "xfs"
+    except Exception:
+        return False
+
+
+def _require_xfs(path: Path) -> None:
+    if not _is_xfs(path):
+        print(f"ERROR: {path} is not on an XFS filesystem. XFS reflink required for snapshots.",
+              file=sys.stderr)
+        sys.exit(1)
+
+
+def snapshot_dir(label: str) -> Path:
+    return ROOT / label
+
+
+def btime(path: Path) -> int:
+    """Creation time of *path*, from the filesystem.
+
+    Uses statx birth time (`stat -c %W`). Falls back to mtime on filesystems
+    that do not record a birth time (where %W reports 0).
+    """
+    try:
+        out = _run(["stat", "-c", "%W", str(path)], check=False)
+        w = int(out.stdout.strip() or 0)
+    except Exception:
+        w = 0
+    if w > 0:
+        return w
+    try:
+        return int(path.stat().st_mtime)
+    except OSError:
+        return 0
+
+
+def _fmt(epoch: int) -> str:
+    if not epoch:
+        return "?"
+    return datetime.fromtimestamp(epoch).isoformat(timespec="seconds")
+
+
+# ── index: a single key/value store, label -> source ─────────────────────
+
+def load_index() -> dict[str, str]:
+    """Read the index. Missing or malformed => empty (with a warning)."""
+    if not INDEX.is_file():
+        return {}
+    try:
+        data = json.loads(INDEX.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"WARNING: could not parse {INDEX} ({exc}); treating as empty.",
+              file=sys.stderr)
+        return {}
+    if not isinstance(data, dict):
+        print(f"WARNING: {INDEX} is not a label->source mapping; treating as empty.",
+              file=sys.stderr)
+        return {}
+    return {str(k): str(v) for k, v in data.items()}
+
+
+def save_index(index: dict[str, str]) -> None:
+    """Write the index atomically."""
+    ROOT.mkdir(parents=True, exist_ok=True)
+    tmp = INDEX.with_suffix(".tmp")
+    tmp.write_text(json.dumps(dict(sorted(index.items())), indent=2) + "\n")
+    tmp.replace(INDEX)
+
+
+def _source_for(label: str) -> Path | None:
+    src = load_index().get(label)
+    if not src:
+        return None
+    return Path(src)
+
+
+# ── subcommands ──────────────────────────────────────────────────────────
+
+def cmd_verify(args: argparse.Namespace) -> None:
+    """Verify XFS filesystem and that reflink works."""
+    path = Path(args.path).resolve()
+    _require_xfs(path)
+
+    test_src = path / ".xfs_snapshot_test_src"
+    test_dst = path / ".xfs_snapshot_test_dst"
+    try:
+        test_src.write_text("reflink smoke test")
+        _run(["cp", "--reflink=always", str(test_src), str(test_dst)])
+        print(f"OK: {path} is XFS, reflink works.")
+    except subprocess.CalledProcessError:
+        print(f"ERROR: XFS filesystem detected at {path}, but cp --reflink=always failed.",
+              file=sys.stderr)
+        sys.exit(2)
+    finally:
+        test_src.unlink(missing_ok=True)
+        test_dst.unlink(missing_ok=True)
+
+
+def cmd_create(args: argparse.Namespace) -> None:
+    """Create an XFS reflink snapshot and record it in the index."""
+    source = Path(args.path).resolve()
+    if not source.is_dir():
+        print(f"ERROR: {source} is not a directory.", file=sys.stderr)
+        sys.exit(1)
+    _require_xfs(source)
+
+    target = snapshot_dir(args.label)
+    if target.exists():
+        print(f"ERROR: snapshot '{args.label}' already exists at {target}.", file=sys.stderr)
+        sys.exit(1)
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    print(f"Snapshotting {source} -> {target} ...")
+    _run(["cp", "-a", "--reflink=always", str(source), str(target)])
+
+    index = load_index()
+    index[args.label] = str(source)
+    save_index(index)
+    print(f"Snapshot '{args.label}' created.")
+
+
+def cmd_update(args: argparse.Namespace) -> None:
+    """Fast-update an existing snapshot via rsync (only changed files)."""
+    index = load_index()
+    if args.label not in index:
+        print(f"ERROR: snapshot '{args.label}' not found.", file=sys.stderr)
+        sys.exit(1)
+
+    snap_target = snapshot_dir(args.label)
+    source = Path(args.path).resolve() if args.path else Path(index[args.label])
+
+    if not source.is_dir():
+        print(f"ERROR: source path '{source}' is not a directory or does not exist.",
+              file=sys.stderr)
+        sys.exit(1)
+    if not snap_target.is_dir():
+        print(f"ERROR: snapshot directory '{snap_target}' is missing.", file=sys.stderr)
+        sys.exit(1)
+
+    # Nothing inside a snapshot dir is metadata, so no exclusions are needed.
+    rsync_cmd = ["rsync", "-a", "--delete"]
+    if args.dry_run:
+        rsync_cmd.append("--dry-run")
+    rsync_cmd.extend([str(source) + "/", str(snap_target) + "/"])
+
+    if args.dry_run:
+        print(f"[dry-run] rsync -a --delete (source={source}) -> (snapshot={snap_target})")
+        print()
+
+    result = _run(rsync_cmd, check=False)
+    if result.returncode == 0:
+        if args.dry_run:
+            print(result.stdout if result.stdout else "  (no changes to sync)")
+        else:
+            lines = result.stdout.strip().split("\n") if result.stdout.strip() else []
+            changed = len([ln for ln in lines if ln and not ln.startswith(".")])
+            if changed:
+                print(f"Updated snapshot '{args.label}' -- {changed} file(s) changed.")
+            else:
+                print(f"Snapshot '{args.label}' is already up to date.")
+    else:
+        print(result.stderr or result.stdout, file=sys.stderr)
+        sys.exit(result.returncode)
+
+    if args.path:
+        index[args.label] = str(source)
+        save_index(index)
+
+
+def cmd_list(args: argparse.Namespace) -> None:
+    """List snapshots, and flag any directory the index does not describe."""
+    index = load_index()
+    on_disk = {d.name for d in ROOT.iterdir() if d.is_dir()} if ROOT.exists() else set()
+
+    rows = []
+    for label in sorted(on_disk | set(index)):
+        src = index.get(label, "")
+        if not src:
+            rows.append((label, "(NOT IN INDEX)", "?"))
+            continue
+        if label not in on_disk:
+            rows.append((label, src, "(MISSING)"))
+            continue
+        rows.append((label, src, _fmt(btime(snapshot_dir(label)))))
+
+    if args.json:
+        print(json.dumps(
+            [{"label": l, "source": s, "created": c} for l, s, c in rows], indent=2))
+        return
+
+    if not rows:
+        print("No snapshots found.")
+        return
+
+    print(f"{'LABEL':<20} {'SOURCE':<40} {'CREATED'}")
+    print("-" * 90)
+    for label, src, created in rows:
+        print(f"{label:<20} {src:<40} {created}")
+
+    unindexed = sorted(on_disk - set(index))
+    missing = sorted(set(index) - on_disk)
+    if unindexed:
+        print(f"\nWARNING: {len(unindexed)} snapshot director(y/ies) not in the index "
+              f"-- {INDEX}", file=sys.stderr)
+        for label in unindexed:
+            print(f"  {label}", file=sys.stderr)
+    if missing:
+        print(f"\nWARNING: {len(missing)} indexed label(s) have no directory on disk.",
+              file=sys.stderr)
+        for label in missing:
+            print(f"  {label}", file=sys.stderr)
+
+
+def cmd_diff(args: argparse.Namespace) -> None:
+    """Show diff between a snapshot and its source (or another path)."""
+    src = _source_for(args.label)
+    if src is None:
+        print(f"ERROR: snapshot '{args.label}' not found.", file=sys.stderr)
+        sys.exit(1)
+
+    snap_target = snapshot_dir(args.label)
+    compare = Path(args.path).resolve() if args.path else src
+
+    if not snap_target.is_dir():
+        print(f"ERROR: snapshot directory {snap_target} is missing.", file=sys.stderr)
+        sys.exit(1)
+    if not compare.is_dir():
+        print(f"ERROR: compare path {compare} is not a directory.", file=sys.stderr)
+        sys.exit(1)
+
+    flag = "-ruN" if args.full else "-rq"
+    result = _run(["diff", flag, str(snap_target), str(compare)], check=False)
+    if result.returncode == 0:
+        print("No differences.")
+    elif result.returncode == 1:
+        print(result.stdout)
+        sys.exit(1)
+    else:
+        print(result.stderr or result.stdout, file=sys.stderr)
+        sys.exit(result.returncode)
+
+
+def cmd_restore(args: argparse.Namespace) -> None:
+    """Restore from a snapshot. No metadata lives in a snapshot, so a restore
+    copies only the snapshot's own content."""
+    src = _source_for(args.label)
+    if src is None:
+        print(f"ERROR: snapshot '{args.label}' not found.", file=sys.stderr)
+        sys.exit(1)
+
+    snap_target = snapshot_dir(args.label)
+    dest = Path(args.path).resolve() if args.path else src
+
+    if not snap_target.is_dir():
+        print(f"ERROR: snapshot directory {snap_target} is missing.", file=sys.stderr)
+        sys.exit(1)
+
+    if args.file:
+        src_file = snap_target / args.file
+        dest_file = dest / args.file
+        if not src_file.exists():
+            print(f"ERROR: '{args.file}' not found in snapshot.", file=sys.stderr)
+            sys.exit(1)
+        if dest_file.exists() and not args.force:
+            print(f"ERROR: {dest_file} exists. Use --force to overwrite.", file=sys.stderr)
+            sys.exit(1)
+        if args.dry_run:
+            print(f"[dry-run] would cp --reflink=always {src_file} -> {dest_file}")
+        else:
+            dest_file.parent.mkdir(parents=True, exist_ok=True)
+            _run(["cp", "--reflink=always", str(src_file), str(dest_file)])
+            print(f"Restored '{args.file}' from snapshot '{args.label}'.")
+        return
+
+    if not args.dry_run and not dest.exists():
+        dest.mkdir(parents=True, exist_ok=True)
+
+    rsync_cmd = ["rsync", "-a", "--delete"]
+    if args.dry_run:
+        rsync_cmd.append("--dry-run")
+    rsync_cmd.extend([str(snap_target) + "/", str(dest) + "/"])
+
+    if args.dry_run:
+        print(f"[dry-run] {' '.join(shlex.quote(a) for a in rsync_cmd)}")
+
+    result = _run(rsync_cmd, check=False)
+    if result.returncode == 0:
+        if args.dry_run:
+            if result.stdout:
+                print(result.stdout)
+        else:
+            print(f"Restored '{dest}' from snapshot '{args.label}'.")
+    else:
+        print(result.stderr or result.stdout, file=sys.stderr)
+        sys.exit(result.returncode)
+
+
+def cmd_rm(args: argparse.Namespace) -> None:
+    """Remove a snapshot and drop it from the index."""
+    target = snapshot_dir(args.label)
+    index = load_index()
+    if not target.exists() and args.label not in index:
+        print(f"ERROR: snapshot '{args.label}' not found.", file=sys.stderr)
+        sys.exit(1)
+
+    if not args.yes:
+        response = input(f"Remove snapshot '{args.label}' at {target}? [y/N] ")
+        if response.strip().lower() != "y":
+            print("Cancelled.")
+            return
+
+    if target.exists():
+        shutil.rmtree(target)
+    index.pop(args.label, None)
+    save_index(index)
+    print(f"Snapshot '{args.label}' removed.")
+
+
+def cmd_prune(args: argparse.Namespace) -> None:
+    """Prune old snapshots, keeping only the 2 most recent per source path."""
+    index = load_index()
+    on_disk = {d.name for d in ROOT.iterdir() if d.is_dir()} if ROOT.exists() else set()
+    labels = sorted((set(index) | on_disk))
+    if not labels:
+        print("No snapshots to prune.")
+        return
+
+    groups: dict[str, list[str]] = {}
+    for label in labels:
+        src = index.get(label, "")
+        groups.setdefault(src, []).append(label)
+
+    target_dir = str(Path(args.dir).resolve()) if args.dir else None
+
+    removed = kept = 0
+    for src, group in groups.items():
+        if target_dir and src != target_dir:
+            continue
+        group.sort(key=lambda l: btime(snapshot_dir(l)), reverse=True)
+        if len(group) <= 2:
+            kept += len(group)
+            continue
+        for label in group[2:]:
+            target = snapshot_dir(label)
+            if target.exists():
+                shutil.rmtree(target)
+            index.pop(label, None)
+            print(f"  Pruned: {label} ({_fmt(btime(target))})")
+            removed += 1
+        kept += 2
+
+    if removed:
+        save_index(index)
+
+    if target_dir and removed == 0:
+        print(f"No snapshots to prune for '{target_dir}'.")
+    elif not target_dir and removed == 0:
+        print("No snapshots to prune -- all groups have 2 or fewer.")
+    else:
+        print(f"Pruned {removed} snapshot(s), kept {kept}.")
+
+
+# ── argparse setup ───────────────────────────────────────────────────────
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="xfs-snapshot",
+        description="XFS reflink snapshot tool -- create, update, restore, and manage CoW snapshots.",
+        epilog=(
+            "Examples:\n"
+            "  xfs-snapshot create my-backup --path /home/ekl/projects\n"
+            "  xfs-snapshot update my-backup\n"
+            "  xfs-snapshot diff my-backup --full\n"
+            "  xfs-snapshot list\n"
+            "  xfs-snapshot restore my-backup --file src/main.py\n"
+            "  xfs-snapshot restore my-backup --dry-run\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = parser.add_subparsers(dest="command", required=True,
+                                title="Commands",
+                                description="Use 'xfs-snapshot <command> --help' for detailed options.")
+
+    p_verify = sub.add_parser("verify",
+        help="Check if a path is on XFS and reflink works",
+        description="Checks whether the given path resides on an XFS filesystem and that "
+                    "cp --reflink=always works correctly.",
+        epilog="Example: xfs-snapshot verify --path /home/ekl")
+    p_verify.add_argument("--path", default=".",
+        help="Path to check (default: current directory)")
+    p_verify.set_defaults(func=cmd_verify)
+
+    p_create = sub.add_parser("create",
+        help="Create a new snapshot of a directory",
+        description=f"Creates a full CoW snapshot of a source directory using XFS reflink. "
+                    f"The snapshot is stored under {ROOT}/<label>/ and recorded in the index.",
+        epilog="Example: xfs-snapshot create pre-gopher-patches --path ~/.hermes/hermes-agent")
+    p_create.add_argument("label",
+        help=f"Name for the snapshot (used as directory name under {ROOT}/)")
+    p_create.add_argument("--path", default=".",
+        help="Source directory to snapshot (default: current directory)")
+    p_create.set_defaults(func=cmd_create)
+
+    p_update = sub.add_parser("update",
+        help="Fast-update an existing snapshot with only changed files",
+        description="Uses rsync to copy only changed/new files from the source into an existing "
+                    "snapshot, and removes files deleted from the source (--delete).",
+        epilog="Examples:\n"
+               "  xfs-snapshot update my-backup\n"
+               "  xfs-snapshot update my-backup --path /home/ekl/projects/new-location\n"
+               "  xfs-snapshot update my-backup --dry-run")
+    p_update.add_argument("label", help="Snapshot label to update (must already exist)")
+    p_update.add_argument("--path", default=None,
+        help="Source directory (default: original source from the index)")
+    p_update.add_argument("--dry-run", action="store_true",
+        help="Show what would be synced without copying anything")
+    p_update.set_defaults(func=cmd_update)
+
+    p_list = sub.add_parser("list",
+        help="List all snapshots with labels, sources, and creation dates",
+        description=f"Displays every snapshot, showing label, source path and creation time "
+                    f"(read from the snapshot directory's birth time). Any directory not "
+                    f"described by {INDEX} is reported.")
+    p_list.add_argument("--json", action="store_true",
+        help="Output as JSON for programmatic use")
+    p_list.set_defaults(func=cmd_list)
+
+    p_diff = sub.add_parser("diff",
+        help="Compare snapshot contents against the source directory",
+        description="Shows what files differ between a snapshot and its source (or a custom path).",
+        epilog="Examples:\n"
+               "  xfs-snapshot diff my-backup\n"
+               "  xfs-snapshot diff my-backup --full\n"
+               "  xfs-snapshot diff my-backup --path /custom/path")
+    p_diff.add_argument("label", help="Snapshot label to compare")
+    p_diff.add_argument("--path", default=None,
+        help="Path to compare against (default: source from the index)")
+    p_diff.add_argument("--full", action="store_true",
+        help="Show full unified diff (-ruN) instead of just file-name summary (-rq)")
+    p_diff.set_defaults(func=cmd_diff)
+
+    p_restore = sub.add_parser("restore",
+        help="Restore files from a snapshot back to their source",
+        description="Restores files from a snapshot to the source directory (or a custom "
+                    "destination). By default restores the entire directory. Use --file to "
+                    "restore a single file. Use --dry-run to preview.",
+        epilog="Examples:\n"
+               "  xfs-snapshot restore my-backup\n"
+               "  xfs-snapshot restore my-backup --file src/main.py\n"
+               "  xfs-snapshot restore my-backup --dry-run\n"
+               "  xfs-snapshot restore my-backup --path /tmp/restore --force")
+    p_restore.add_argument("label", help="Snapshot label to restore from")
+    p_restore.add_argument("--file", default=None,
+        help="Restore a single file only (relative path within the snapshot)")
+    p_restore.add_argument("--path", default=None,
+        help="Destination directory (default: source from the index)")
+    p_restore.add_argument("--dry-run", action="store_true",
+        help="Show what would be restored without copying any files")
+    p_restore.add_argument("--force", action="store_true",
+        help="Overwrite existing files without error")
+    p_restore.set_defaults(func=cmd_restore)
+
+    p_rm = sub.add_parser("rm",
+        help="Delete a snapshot permanently",
+        description="Removes a snapshot directory and drops it from the index. Prompts for "
+                    "confirmation unless --yes is passed.",
+        epilog="Example: xfs-snapshot rm old-backup")
+    p_rm.add_argument("label", help="Snapshot label to delete")
+    p_rm.add_argument("--yes", action="store_true",
+        help="Skip the confirmation prompt")
+    p_rm.set_defaults(func=cmd_rm)
+
+    p_prune = sub.add_parser("prune",
+        help="Keep only the 2 most recent snapshots per source path",
+        description="Groups snapshots by source directory and removes all but the 2 most recent "
+                    "(by directory creation time) for each group.",
+        epilog="Examples:\n"
+               "  xfs-snapshot prune\n"
+               "  xfs-snapshot prune /home/ekl/projects")
+    p_prune.add_argument("dir", nargs="?",
+        help="Optional: only prune snapshots of this source directory")
+    p_prune.set_defaults(func=cmd_prune)
+
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

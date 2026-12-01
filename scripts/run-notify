@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# run-notify — run a command in the background, exit immediately, and keep the
+# calling agent informed with periodic status + a wake when it finishes.
+#
+# PURPOSE (Evan, 2026-11-29): make ANY long-running command set-and-forget AND
+# observable. The wrapper returns instantly; a subshell runs the command and:
+#   - reports the output file + PID right at start
+#   - sends a status update every 5 min (still running, PID, elapsed, last line)
+#   - sends a wake with the command + exit code + output file when it finishes
+# The agent can inspect the output file (or the process by PID) at any time, so
+# it can tell if a long test is taking too long or looks wrong mid-run.
+#
+# SELF-DAEMONIZE (Evan, 2026-12-01): the worker is detached into its own
+# session (setsid) and reparented to init, so it is not tied to the launching
+# shell's process group. No external supervisors (systemd etc.) involved — the
+# script handles its own backgrounding.
+#
+# Usage:
+#   run-notify <command...>
+#
+# The caller is found from env: USERNAME (the agent profile that ran the
+# wrapper). Status/wake messages are injected as user turns via `hermes send -t`.
+
+set -u
+# pipefail (Evan 2026-12-01): report the TRUE exit code of piped commands.
+# Without it, `pytest ... | tail` reports tail's 0 and a failing run looks green.
+set -o pipefail
+
+cmd="$*"
+# Unique output file (pid + timestamp so concurrent invocations don't collide).
+out="/tmp/run-notify-$$-$(date +%s).log"
+profile="${USERNAME:-}"
+# Status interval in seconds (default 300 = 5 min; override with env for testing).
+interval="${RUN_NOTIFY_INTERVAL_SECONDS:-300}"
+
+# Worker body: run the command, monitor it, heartbeat, then wake on completion.
+# Exported so the detached subshell can call it.
+worker() {
+  # pipefail must live HERE: the setsid detach re-execs bash (line ~90), and
+  # runtime options don't survive a re-exec — exported functions do. Without
+  # this, `pytest ... | tail` reports tail's 0 and failures look green.
+  set -o pipefail
+  eval "$cmd" >"$out" 2>&1 &
+  runpid=$!
+  start=$(date +%s)
+  last_report=$start
+
+  if [ -n "$profile" ]; then
+    hermes send -t "$profile" \
+      "run-notify started: \`$cmd\` (PID $runpid). Output file: $out" \
+      >/dev/null 2>&1 || true
+  fi
+
+  while kill -0 "$runpid" 2>/dev/null; do
+    now=$(date +%s)
+    if [ $((now - last_report)) -ge "$interval" ]; then
+      last_report=$now
+      elapsed=$((now - start))
+      lastline=$(tail -n1 "$out" 2>/dev/null | cut -c1-400)
+      if [ -n "$profile" ]; then
+        hermes send -t "$profile" \
+          "run-notify [${elapsed}s]: \`$cmd\` still running (PID $runpid). Output: $out. Last line: ${lastline}" \
+          >/dev/null 2>&1 || true
+      fi
+    fi
+    sleep 5
+  done
+
+  wait "$runpid"
+  rc=$?
+  {
+    echo ""
+    echo "=== run-notify finished ==="
+    echo "command:    $cmd"
+    echo "exit code:  $rc"
+    echo "output file: $out"
+  } >>"$out"
+  if [ -n "$profile" ]; then
+    hermes send -t "$profile" \
+      "run-notify finished: \`$cmd\` exited $rc. Full output: $out" \
+      >/dev/null 2>&1 || true
+  fi
+}
+
+export -f worker
+export cmd out profile interval
+
+# Detach: new session, stdio dropped, reparented to init. The launching shell
+# exits immediately; the worker keeps running on its own.
+if command -v setsid >/dev/null 2>&1; then
+  setsid bash -c 'worker' </dev/null >/dev/null 2>&1 &
+else
+  ( worker ) </dev/null >/dev/null 2>&1 &
+fi
+
+exit 0
