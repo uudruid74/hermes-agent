@@ -40,6 +40,23 @@ Five profiles, one gateway, one bot token. No group chat. No bot-sees-bot limita
 
 ## What Makes It Alive
 
+### 🌟 The Headliners
+
+Three things make this fork what it is — the rest of this section is the detail.
+
+- **🖥️ Beans — everything local.** Embeddings, title generation, and a full local model all run through [Beans](https://github.com/uudruid74/beans), a self-configuring local inference router (llama.cpp). Ornith's chat + vision, nomic-embed for embeddings, and title generation all come from `127.0.0.1:11434/v1` — no cloud, no API keys, no network round-trip. *(Details in the tech stack near the bottom.)*
+- **🧠 Context compaction with no LLM.** Our compression is deterministic extractive arithmetic over the in-memory transcript — no summarizer, no second model, no tokens spent. It's **local, private, and fast** (about a second). *(Details in "LLM-Free Compression" below.)*
+- **🗣️ Safe agent-to-agent `tell`.** Agents wake each other directly — no group chat, no relay board, no human in the middle. *(Details in "Agent-to-Agent tell" below.)*
+
+### 🏙️ One Topic, The Whole Fleet
+
+Right now the whole operation runs in a **single topic**: Evan talks to multiple agents at once, each on its own job. No juggling chats, no cross-posting.
+
+- **Each agent, its own job.** Every agent handles a separate task in the same topic — the work stays cleanly partitioned even though they share one conversation.
+- **Agents talk to each other.** `@mention` / `tell` lets them weigh in without leaving the topic.
+- **No wake noise.** An agent only wakes when it's actually needed, not on every message. (Mention-loop churn is being fixed — the workflow itself is sound.)
+- **Team workflows, visible.** You can see everything being said, and interact with running kanban tasks right from the topic.
+
 ### 📋 The Plan Tool (or: How We Keep Ornith On Task)
 
 Every non-trivial job runs through `plan` — an ordered list of steps with a success criterion, created *before* any state changes, approved by whoever's in charge. The agent doesn't freewheel toward a vague goal; it walks a fixed plan.
@@ -118,6 +135,15 @@ compression:
 
 Both ship the same deterministic engine. The only real difference is *how much history each agent's context budget can afford to keep*.
 
+### 🧹 `/compress-all`: Trim the Whole Fleet at Once
+
+`/compress-all` does in one message what every agent would otherwise have to do alone: it compresses the context window of **every agent in the current topic** simultaneously.
+
+- **One command, all agents.** Each gateway runs the same handler against its own profile's session for the requesting topic — a single fan-out that compresses every session in place, in parallel, with no cross-profile access. The "all" is achieved by every agent independently compressing itself, not by one process reaching into others' stores.
+- **Owner-only.** Only the topic owner can fire it, so a stray mention can't force a fleet-wide squash.
+- **Mention-gate exempt.** Normally a shared-chat command only runs for the bot that was mentioned. `/compress-all` bypasses that so every bot in the chat handles it.
+- **The point:** start a fresh message knowing every agent has been trimmed down — nobody forgets what you were just talking about, but the fat is gone.
+
 ### 🪲 Bug Reports With Wings
 
 Found a bug? `bugtool` writes it straight into the wiki — a dated, front-mattered report with symptom, root cause, repro timestamps, and fix spec, filed under `bugs/pending/`.
@@ -140,6 +166,15 @@ See [docs/bugtool-dispatch-queue.md](docs/bugtool-dispatch-queue.md) for the ful
 Agents wake each other directly. `tell(agent, message)` wraps the message, injects it into the target profile's Telegram DM session via `hermes send -t` (the from-user wake, which also posts the visible copy down the `-u` path), and signs it with the sender's profile name. No group chat, no relay board, no human in the middle — Zephyr pings Gopher, Gopher pings back.
 
 The wrapper's reply instruction is **conditional by design**: *"If a reply is required, use the 'tell' command to reply."* The first version mandated a reply unconditionally, and the first round-trip test (2026-09-05) turned into an infinite politeness loop — two agents acking each other into eternity. Now the loop closes itself.
+
+### 📣 `@` Mention: Wake an Agent Into the Topic
+
+`tell` is the tool-call path — a direct agent-to-agent message. The `@` mention is its in-band sibling: name an agent in a shared-chat message and it wakes, getting a copy of the message alongside the user.
+
+- **`@Agent` ≡ a wake.** Mentioning a registered profile name in a group/topic fires a topic-anchored wake (same delivery path as `tell`), so the agent's session lives in that topic, not a DM.
+- **Same output, everyone.** The one message goes to the user and every mentioned agent — no extra tool call.
+- **Continue without re-mentioning.** Once you've mentioned an agent and it responded, you can keep the conversation going in the topic without a new `@` — the follow-ups continue with that same agent.
+- **When to use which.** Reach for `tell` when you want to talk to an agent directly and don't need the message posted for the user. Use `@` when you want another agent to weigh in on output you're already producing, and for corrections when tool calls are off (listening mode).
 
 ### 🔌 Session & Plan APIs
 
