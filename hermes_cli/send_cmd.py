@@ -383,23 +383,24 @@ def _emit_result(
     return _FAILURE_EXIT
 
 
+_WAKE_COPY_MAX = 380  # keep the whole visible copy under 400 chars (Evan 2026-12-01)
+
+
 def _wake_visible_copy_message(target: str, message: str) -> str:
-    """Return the FULL payload for the mandatory ``-u`` copy of a ``-t`` wake.
+    """Return the payload for the mandatory ``-u`` copy of a ``-t`` wake.
 
     Evan's rule (2026-11-11): *"At NO TIME EVER should [I] be denied from
     seeing the messages that are traveling through my system. A tell command
     MUST show me the full payload, always."*
 
-    This previously collapsed any wake over 200 chars down to its first line
-    plus a ``(wake payload: N chars; run continues in the agent's session)``
-    note, to stop a 106K cron-journal payload chunking into 29 outbound
-    messages. That cap made every agent-to-agent tell unreadable: a pente
-    board whose first line is a code fence arrived as a bare "```" plus the
-    note, and the real content was never shown to the human.
-
-    The cap is REMOVED. The visible copy IS the payload. A long payload chunks
-    into several messages — accepted cost of never hiding what travels
-    through the system.
+    Amended (Evan 2026-12-01: "truncate if over the limit"): the copy shows
+    the FULL payload up to the limit; past it, it truncates with a
+    ``(wake payload: N chars; …)`` marker. Two previous shapes were wrong:
+    collapsing to the first line hid real content (a pente board's code
+    fence arrived as a bare ``````, ad96f4eecf), and no cap at all chunked a
+    106K cron brief into 29 outbound chat messages (t_94b593b6). The wake
+    itself always delivers the full payload into the target session — the
+    chat copy is the visibility surface, not the transport.
     """
     try:
         stripped = message.strip()
@@ -409,7 +410,14 @@ def _wake_visible_copy_message(target: str, message: str) -> str:
     if not stripped:
         return f"wake fired: {target} (empty payload)"
 
-    return stripped
+    if len(stripped) <= _WAKE_COPY_MAX:
+        return stripped
+
+    marker = (
+        f"\n(wake payload: {len(stripped)} chars; run continues in the "
+        "agent's session)"
+    )
+    return stripped[: _WAKE_COPY_MAX - len(marker)] + marker
 
 
 def _list_targets(platform_filter: Optional[str], *, json_mode: bool) -> int:

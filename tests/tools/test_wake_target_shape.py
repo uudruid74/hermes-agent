@@ -82,9 +82,22 @@ def test_session_origin_chatless_keeps_cli_shape(profile_home, monkeypatch):
 
 def test_session_origin_self_echo_falls_back_to_bare(profile_home, monkeypatch):
     """Waking the acting session is a self-echo — bare profile fallback."""
+    from gateway.session_context import clear_session_vars, set_session_vars
+
     monkeypatch.setenv("HERMES_SESSION_ID", "sess-live")
     _origin(monkeypatch, platform="session", chat_id="sess-live")
-    target = kanban_db.wake_target_for(_conn(), "t_x", "gopher")
+    # Bind the acting identity through the REAL session context. The
+    # ContextVars are gateway-authoritative once any host has bound a session
+    # in this process (monotonic engagement latch — deliberately ignores the
+    # os.environ mirror to stop stale-env leaks). An env-only monkeypatch is
+    # therefore ignored after cron/dispatch/gateway tests have bound sessions,
+    # which made this test order-dependent: red in full-suite runs, green in
+    # isolation (2026-12-01). Bind explicitly; run green either way.
+    tokens = set_session_vars(session_id="sess-live")
+    try:
+        target = kanban_db.wake_target_for(_conn(), "t_x", "gopher")
+    finally:
+        clear_session_vars(tokens)
     assert target == "gopher"
 
 
