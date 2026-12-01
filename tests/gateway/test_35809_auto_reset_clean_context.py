@@ -155,10 +155,13 @@ def _bloat(n):
     # fixture is a valid conversation: load_transcript is a live-replay
     # restore site and heals alternation violations on load (#64934), so a
     # degenerate all-user transcript would be merged into one message.
+    # Each row carries a unique content suffix: session-write dedup collapses
+    # identical rows, and a seed of 120 identical messages would collapse to
+    # 2, defeating the bloat precondition.
     return [
         {
             "role": "user" if i % 2 == 0 else "assistant",
-            "content": "x" * 2000,
+            "content": ("x" * 1999) + str(i),
         }
         for i in range(n)
     ]

@@ -36,6 +36,17 @@ def test_session_store_default_db_uses_runtime_hermes_home(tmp_path, monkeypatch
     fake_home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(fake_home))
 
+    # The root conftest re-pins hermes_state.DEFAULT_DB_PATH to its own
+    # per-test home (the isolation invariant), and that deliberate re-point
+    # takes first precedence in _default_db_path(). Restore the import-time
+    # snapshot so the runtime HERMES_HOME redirect decides the default path —
+    # exactly the behavior this regression pins.
+    import hermes_state
+
+    monkeypatch.setattr(
+        hermes_state, "DEFAULT_DB_PATH", hermes_state._IMPORT_DEFAULT_DB_PATH
+    )
+
     with patch("gateway.session.SessionStore._ensure_loaded"):
         store = SessionStore(sessions_dir=tmp_path / "sessions", config=config)
 

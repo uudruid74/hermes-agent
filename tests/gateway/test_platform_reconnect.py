@@ -71,6 +71,7 @@ def _make_runner():
     runner._honcho_configs = {}
     runner._shutdown_all_gateway_honcho = lambda: None
     runner.session_store = MagicMock()
+    runner._session_db = None  # production __init__ default; set by start()
     return runner
 
 

@@ -1,5 +1,5 @@
 """Regression tests for #62034 — pending multi-choice clarify prompts must not
-swallow unrelated thread follow-up messages.
+silently hang on thread follow-up messages.
 
 When a NATIVE interactive multi-choice clarify (buttons rendered,
 ``awaiting_text=False``) is pending, the gateway text-intercept used to
@@ -7,16 +7,19 @@ consume ANY non-command message in the session as the clarify answer —
 arbitrary prose vanished into clarify resolution and the agent appeared to
 ignore the user's thread messages.
 
-After the fix (``tools/clarify_gateway._coerce_text_response`` rejects
-arbitrary prose for native multi-choice prompts):
+The first fix (``07cbb500b6``) rejected arbitrary prose for native
+multi-choice prompts so it fell through the intercept as a normal turn. That
+semantics was deliberately replaced on 2026-08-10 (``619d99ef0a``): rejecting
+left the clarify pending until timeout and the agent hung on "No Answer", so
+any typed text now RESOLVES the clarify as a "something else" answer
+(``_coerce_text_response`` never returns None for user input). The tests
+below pin the CURRENT semantics:
 
   * numeric selections ("2") and exact choice labels still resolve, and
-  * arbitrary prose falls through the intercept and continues as a normal
-    message-handling turn.
-
-Open-ended clarifies, explicit "Other" text-capture mode, and the base
-adapter's numbered-text fallback (which flips ``awaiting_text`` at send time)
-keep accepting free text.
+  * arbitrary prose resolves as a "something else" answer (the clarify
+    completes with the text — the agent does not hang), and
+  * open-ended clarifies and explicit "Other" text-capture mode keep
+    accepting free text.
 """
 
 from unittest.mock import patch
@@ -109,8 +112,13 @@ async def _dispatch(runner, event):
 
 
 @pytest.mark.asyncio
-async def test_thread_prose_not_swallowed_by_native_multi_choice_clarify():
-    """Arbitrary prose during a pending button-clarify continues as a normal turn."""
+async def test_thread_prose_resolves_native_multi_choice_as_something_else():
+    """Arbitrary prose during a pending button-clarify resolves as a
+    "something else" answer — current semantics since 619d99ef0a
+    (2026-08-10): rejecting prose left the clarify pending until timeout and
+    the agent hung on "No Answer". The gateway intercepts the text as the
+    answer, acks with "", and the clarify completes with the typed text.
+    """
     _clear_clarify_state()
     from tools import clarify_gateway as cm
 
@@ -120,16 +128,17 @@ async def test_thread_prose_not_swallowed_by_native_multi_choice_clarify():
     entry = cm.register("cl-native", SESSION_KEY, "Pick a UI variant", ["buttons", "dropdown"])
     assert entry.awaiting_text is False
 
-    with pytest.raises(_FellThroughIntercept):
-        await _dispatch(runner, _event("just checking the visual UI, no need to pass any data"))
+    result = await _dispatch(runner, _event("just checking the visual UI, no need to pass any data"))
 
-    # The clarify entry must still be pending and unresolved.
+    # The clarify resolved with the prose as the "something else" answer —
+    # the agent does not hang, and the message does not continue as a turn.
+    assert result == ""
     with cm._lock:
         entry = cm._entries.get("cl-native")
     assert entry is not None
-    assert not entry.event.is_set()
+    assert entry.event.is_set()
+    assert entry.response == "just checking the visual UI, no need to pass any data"
     _clear_clarify_state()
-
 
 @pytest.mark.asyncio
 async def test_prose_still_accepted_after_other_flips_text_capture():

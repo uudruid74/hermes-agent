@@ -230,6 +230,26 @@ class TestDiscordMultiImage:
         )
         monkeypatch.setitem(sys.modules, "aiohttp", fake_aiohttp)
         monkeypatch.setattr(discord_adapter, "is_safe_url", lambda url: True)
+        # The url_safety layer resolves hostnames via socket.getaddrinfo and
+        # blocks when DNS fails — example.test can never resolve in a test
+        # environment. Stub the resolution seam to a public IP so redirect
+        # safety is exercised without network/DNS.
+        import socket as _socket
+
+        def _fake_getaddrinfo(host, port, *args, **kwargs):
+            return [
+                (
+                    _socket.AF_INET,
+                    _socket.SOCK_STREAM,
+                    6,
+                    "",
+                    ("93.184.216.34", port or 0),
+                )
+            ]
+
+        monkeypatch.setattr(
+            "tools.url_safety.socket.getaddrinfo", _fake_getaddrinfo
+        )
 
         mock_channel = MagicMock()
         mock_channel.send = AsyncMock(return_value=MagicMock(id=1))

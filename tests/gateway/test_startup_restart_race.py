@@ -89,6 +89,7 @@ def make_startup_runner(tmp_path):
     runner.hooks.emit = AsyncMock()
     runner.session_store = MagicMock()
     runner.session_store.suspend_recently_active.return_value = 0
+    runner._session_db = None  # production __init__ default; set by start()
     runner.delivery_router = MagicMock()
     runner.delivery_router.adapters = {}
 
