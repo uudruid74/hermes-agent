@@ -64,16 +64,17 @@ class TestConstructionAndNormalization:
 
 class TestToCanonical:
     def test_handle_to_profile(self, registry):
+        # The '@' survives: a mention stays a mention, its NAME becomes local.
         assert (
             registry.to_canonical("Hi @Clearview_hermes_bot!")
-            == "Hi gopher!"
+            == "Hi @gopher!"
         )
 
     def test_handle_without_at(self, registry):
         assert registry.to_canonical("clearview_hermes_bot said hi") == "gopher said hi"
 
     def test_case_insensitive_handle(self, registry):
-        assert registry.to_canonical("@CLEARVIEW_HERMES_BOT") == "gopher"
+        assert registry.to_canonical("@CLEARVIEW_HERMES_BOT") == "@gopher"
 
     def test_word_boundaries_respected(self, registry):
         # '_' is a word char: a handle glued to other word chars is NOT a mention.
@@ -89,35 +90,43 @@ class TestToCanonical:
         assert registry.to_canonical(text) == text
 
     def test_multiple_handles_in_one_message(self, registry):
+        # '@' is preserved: translation is mention → mention (Evan 2026-12-01).
         assert (
             registry.to_canonical("@neodaxbot and @zephyrdaxbot and @wintermutedaxbot")
-            == "neo and zephyr and wintermute"
+            == "@neo and @zephyr and @wintermute"
         )
 
     def test_profile_mention_at_sign_normalized(self, registry):
-        # '@Gopher' (Telegram-style profile mention) canonicalizes to the bare
-        # profile name so the session DB records local names.
-        assert registry.to_canonical("@Gopher") == "gopher"
-        assert registry.to_canonical("@gopher is on it") == "gopher is on it"
+        # '@' marks a mention and is preserved; the NAME inside becomes local.
+        # A mention requires the '@' (Evan 2026-12-01).
+        assert registry.to_canonical("@Gopher") == "@gopher"
+        assert registry.to_canonical("@gopher is on it") == "@gopher is on it"
         assert registry.mentions("@Gopher") == ["gopher"]
+        # Bare names are naming, not mentioning.
+        assert registry.mentions("gopher is on it") == []
 
     def test_no_cross_contamination_between_handles(self, registry):
         # 'neodaxbot' must not partially rewrite inside 'neodaxbot' itself when
         # another handle shares a prefix; each replace is whole-word exact.
-        assert registry.to_canonical("@neodaxbot") == "neo"
+        assert registry.to_canonical("@neodaxbot") == "@neo"
 
 
 class TestToPlatform:
     def test_profile_to_handle(self, registry):
-        assert registry.to_platform("Gopher is here") == "@clearview_hermes_bot is here"
+        # Only '@'-mentions translate to handles. Bare names stay bare:
+        # naming is not mentioning (Evan 2026-12-01).
+        assert registry.to_platform("Gopher is here") == "Gopher is here"
+        assert registry.to_platform("@Gopher is here") == "@clearview_hermes_bot is here"
 
     def test_lowercase_profile(self, registry):
-        assert registry.to_platform("gopher") == "@clearview_hermes_bot"
+        assert registry.to_platform("gopher") == "gopher"
+        assert registry.to_platform("@gopher") == "@clearview_hermes_bot"
 
     def test_word_boundaries(self, registry):
-        assert registry.to_platform("neo") == "@neodaxbot"
-        assert registry.to_platform("neon") == "neon"
-        assert registry.to_platform("gopher's") == "@clearview_hermes_bot's"
+        assert registry.to_platform("@neo") == "@neodaxbot"
+        assert registry.to_platform("@neon") == "@neon"
+        assert registry.to_platform("@gopher's") == "@clearview_hermes_bot's"
+        assert registry.to_platform("neo") == "neo"
 
     def test_unregistered_profile_name_passes(self, registry):
         # ornith has no handle in this registry — must pass untouched.
@@ -136,10 +145,14 @@ class TestToPlatform:
 
 class TestMentions:
     def test_detects_handle_and_name_forms(self, registry):
-        assert registry.mentions("@zephyrdaxbot and gopher") == ["zephyr", "gopher"]
+        # A mention requires '@'. The bare name in the same sentence is
+        # naming, not mentioning, and must NOT fire a wake.
+        assert registry.mentions("@zephyrdaxbot and gopher") == ["zephyr"]
+        assert registry.mentions("@zephyrdaxbot and @gopher") == ["zephyr", "gopher"]
 
     def test_deduplicated_first_mention_order(self, registry):
         assert registry.mentions("gopher, Gopher, @clearview_hermes_bot") == ["gopher"]
+        assert registry.mentions("@gopher, @Gopher, @clearview_hermes_bot") == ["gopher"]
 
     def test_no_mentions(self, registry):
         assert registry.mentions("nobody here") == []

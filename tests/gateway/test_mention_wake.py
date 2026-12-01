@@ -173,3 +173,72 @@ class TestFireMentionWakes:
                 _group_event("@gopher hi"), self_profile="neo"
             )
         assert woken == []
+
+
+class TestNamingIsNotMentioning:
+    @pytest.fixture(autouse=True)
+    def _registry(self):
+        with patch("gateway.mention_aliases.load_registry", return_value=REGISTRY):
+            yield
+
+    """2026-12-01 wake storm: plain agent names fired wakes.
+
+    Root cause: the scanner treated NAMING as MENTIONING. A tell envelope
+    reads "Incoming message from wintermute follows:" and quotes the original
+    text, so every wake re-woke the sender — mutually, unboundedly. Evan's
+    rule: "A mention requires an '@' symbol. A tell response does not *mention*
+    the agent. It *names* the agent. There is no @ and so no wake event."
+
+    These pin the rule so the storm can never return.
+    """
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Incoming message from wintermute follows:",
+            "Incoming message from neo follows:\n---\nSo - neo commits. You review.",
+            "A tell response does not mention the agent. It names the agent.",
+            "Neo committed the fix. Wintermute reviewed it. Zephyr noted it.",
+            "So - neodaxbot commits. You review.",
+        ],
+    )
+    def test_plain_names_never_fire_a_wake(self, text):
+        with patch("gateway.mention_wake._dispatch_wake") as dispatch:
+            woken = fire_mention_wakes(_group_event(text), self_profile="wintermute")
+        assert woken == []
+        dispatch.assert_not_called()
+
+    def test_tell_envelope_round_trip_never_wakes(self):
+        """The exact storm shape: a wake quoting a wake, ad infinitum."""
+        envelope = (
+            "Incoming message from wintermute follows:\n---\n"
+            "Incoming message from neo follows:\n---\n"
+            "So - neo commits. Wintermute reviews. Zephyr tests.\n---\n"
+            "If a reply is required, use 'tell' with agent='wintermute'."
+        )
+        with patch("gateway.mention_wake._dispatch_wake") as dispatch:
+            woken = fire_mention_wakes(_group_event(envelope), self_profile="gopher")
+        assert woken == []
+        dispatch.assert_not_called()
+
+    def test_at_mention_still_wakes(self):
+        # Fresh limiter: the module-global default is process-wide and earlier
+        # tests in this file already consumed the (topic, profile) budget.
+        limiter = MentionWakeLimiter(min_interval=0.0)
+        with patch("gateway.mention_wake._dispatch_wake", return_value=True) as dispatch:
+            woken = fire_mention_wakes(
+                _group_event("@gopher please look at this"),
+                self_profile="neo",
+                limiter=limiter,
+            )
+        assert woken == ["gopher"]
+        assert dispatch.call_count == 1
+
+    def test_wake_delivery_events_are_never_scanned(self):
+        """A delivery carrying '@' is still transport, never a new mention."""
+        event = _group_event("@gopher please look at this")
+        event.wake_delivery = True
+        with patch("gateway.mention_wake._dispatch_wake") as dispatch:
+            woken = fire_mention_wakes(event, self_profile="neo")
+        assert woken == []
+        dispatch.assert_not_called()

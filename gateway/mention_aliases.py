@@ -156,10 +156,11 @@ class AliasRegistry:
     # -- matching -------------------------------------------------------
 
     def _build_canonical_re(self) -> Optional[re.Pattern]:
-        # One alternation over handles AND every known profile name, longest
-        # first. The optional leading '@' covers Telegram-style profile
-        # mentions ('@Gopher'); handles carry their own optional '@'.
-        # Whole-word boundaries on both sides.
+        # Wire handles resolve to canonical profile names whether or not they
+        # carry '@' (the session DB records LOCAL names, never telegram
+        # names — Evan 2026-12-01). The '@' is preserved so mention-ness
+        # survives translation. Plain profile names match trivially (they are
+        # already local) and are never rewritten to handles.
         tokens = sorted(
             set(self.handle_to_profile) | set(self.profiles),
             key=len,
@@ -168,58 +169,63 @@ class AliasRegistry:
         if not tokens:
             return None
         alt = "|".join(_escape_regex(t) for t in tokens)
-        return re.compile(rf"(?<![\w])(?:@)?({alt})(?!\w)", re.IGNORECASE)
+        return re.compile(rf"(?<![\w@])(@?)({alt})(?!\w)", re.IGNORECASE)
 
     def _build_platform_re(self) -> Optional[re.Pattern]:
+        # Wire form: ONLY '@'-mentions translate to '@<handle>'. A bare name
+        # ('Neo committed the fix') is naming, not mentioning, and must never
+        # become a live mention on the wire (Evan 2026-12-01: "A mention
+        # requires an '@' symbol").
         profiles = sorted(self.profile_to_handle, key=len, reverse=True)
         if not profiles:
             return None
         alt = "|".join(_escape_regex(p) for p in profiles)
-        return re.compile(rf"(?<![\w@])({alt})(?!\w)", re.IGNORECASE)
+        return re.compile(rf"(?<![\w@])@({alt})(?!\w)", re.IGNORECASE)
 
     def _build_mention_re(self) -> Optional[re.Pattern]:
-        """All known profile names — the mention scan regex (post-canonical).
+        """Registered profiles MENTIONED in canonical text (leading '@').
 
-        ``to_canonical`` leaves canonical text bare of '@', so the scan only
-        needs plain whole-word profile names, including profiles without a
-        wire handle (they are still mentionable).
+        A mention requires the '@' symbol (Evan 2026-12-01): "A tell response
+        does not *mention* the agent. It *names* the agent. There is no @ and
+        so no wake event." Plain names in prose are naming and must never
+        fire a wake.
         """
         profiles = sorted(self.profiles, key=len, reverse=True)
         if not profiles:
             return None
         alt = "|".join(_escape_regex(p) for p in profiles)
-        return re.compile(rf"(?<![\w])({alt})(?!\w)", re.IGNORECASE)
+        return re.compile(rf"(?<![\w@])@({alt})(?!\w)", re.IGNORECASE)
 
     # -- translation ----------------------------------------------------
 
     def to_canonical(self, text: str) -> str:
-        """Translate wire handles → canonical profile names in ``text``.
+        """Resolve wire handles → canonical profile names in ``text``.
 
-        Replaces every whole-word handle (optional leading ``@``,
-        case-insensitive) with its profile name, and normalizes bare
-        ``@Profile`` mentions to the bare profile name. Anything unregistered
-        passes through untouched.
+        Every registered handle becomes its LOCAL profile name so the session
+        DB never stores telegram names (Evan 2026-12-01). The '@' prefix is
+        preserved: '@Clearview_hermes_bot' → '@gopher' (a mention),
+        'Clearview_hermes_bot' → 'gopher' (naming). Plain profile names pass
+        through unchanged. Anything unregistered passes through untouched.
         """
         if not text or self._canonical_re is None:
             return text
 
         def _repl(m: re.Match) -> str:
-            token = m.group(1).lower()
+            at, token = m.group(1), m.group(2).lower()
             prof = self.handle_to_profile.get(token)
             if prof:
-                return prof
+                return f"{at}{prof}"
             if token in self.profiles:
-                return token
+                return f"{at}{token}"
             return m.group(0)
 
         return self._canonical_re.sub(_repl, text)
 
     def to_platform(self, text: str) -> str:
-        """Translate canonical profile names → wire handles in ``text``.
+        """Translate canonical '@profile' mentions → wire '@<handle>'.
 
-        Replaces every whole-word profile name with the platform display form
-        ``@<handle>``. Intended for the transport boundary only — never for
-        session records.
+        Mention → mention, at the transport boundary only. Bare names stay
+        bare: only an '@'-mention is a mention (Evan 2026-12-01).
         """
         if not text or self._platform_re is None:
             return text
@@ -232,7 +238,7 @@ class AliasRegistry:
         return self._platform_re.sub(_repl, text)
 
     def mentions(self, text: str) -> list[str]:
-        """Canonical profile names mentioned in ``text`` (handles or names).
+        """Profiles genuinely MENTIONED in ``text`` (i.e. with '@').
 
         Deterministic order: first-mention order, deduplicated. Used by the
         mention-wake scanner and listen-prompt validation.

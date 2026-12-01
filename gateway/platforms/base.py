@@ -2115,7 +2115,17 @@ class MessageEvent:
     
     # Internal flag — set for synthetic events (e.g. background process
     # completion notifications) that must bypass user authorization checks.
+    # WARNING: this routes the event to the USER as a system message, not to
+    # the target agent. Never use it to tag agent wake deliveries.
     internal: bool = False
+
+    # Agent-wake delivery marker — set on synthetic events that carry a
+    # tell/wake payload INTO a target agent's session. Distinct from
+    # ``internal`` (which is user-facing). Consumers that must not re-process
+    # agent-to-agent traffic skip these: notably the mention-wake scanner,
+    # whose envelope text names the sender and would otherwise re-wake it in
+    # an unbounded loop (2026-12-01 wake storm).
+    wake_delivery: bool = False
 
     # Free-form per-event metadata.  Adapters may set platform-specific
     # signals here (e.g. WhatsApp sets ``whatsapp_from_owner=True`` when

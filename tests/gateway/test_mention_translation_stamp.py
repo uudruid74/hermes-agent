@@ -50,7 +50,9 @@ class TestTranslateInboundMentions:
         event = _group_event("hi @Clearview_hermes_bot")
         with patch("gateway.mention_aliases.load_registry", return_value=REGISTRY):
             out = GatewayRunner._translate_inbound_mentions(event)
-        assert out.text == "hi gopher"
+        # '@' is preserved by translation: mention → mention. The NAME
+        # inside resolves to the local profile name (Evan 2026-12-01).
+        assert out.text == "hi @gopher"
         assert out is not event  # replaced, never mutated in place
 
     def test_no_handle_returns_original(self):
@@ -116,4 +118,4 @@ class TestStampWiredIntoHandleMessage:
         event = _group_event("@clearview_hermes_bot look here")
         with patch("gateway.mention_aliases.load_registry", return_value=REGISTRY):
             out = GatewayRunner._translate_inbound_mentions(event)
-        assert out.text == "gopher look here"
+        assert out.text == "@gopher look here"

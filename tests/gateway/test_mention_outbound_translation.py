@@ -57,9 +57,12 @@ from plugins.platforms.telegram.adapter import TelegramAdapter  # noqa: E402
 
 
 class TestToPlatformWire:
-    def test_translates_profile_to_handle(self):
+    def test_translates_mention_to_handle(self):
+        # Only '@'-mentions become handles on the wire. A bare name is naming,
+        # not mentioning, and must stay bare (Evan 2026-12-01).
         with patch("gateway.mention_aliases.load_registry", return_value=REGISTRY):
-            assert to_platform_wire("Gopher is here") == "@clearview_hermes_bot is here"
+            assert to_platform_wire("@Gopher is here") == "@clearview_hermes_bot is here"
+            assert to_platform_wire("Gopher is here") == "Gopher is here"
 
     def test_unregistered_passthrough(self):
         with patch("gateway.mention_aliases.load_registry", return_value=REGISTRY):

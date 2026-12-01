@@ -107,6 +107,11 @@ def fire_mention_wakes(
     """
     if getattr(event, "internal", False):
         return []
+    # Agent wake deliveries are transport, not conversation: their envelope
+    # names the sender ("Incoming message from X"), so scanning them re-wakes
+    # the sender and the agents ping-pong unboundedly (2026-12-01 storm).
+    if getattr(event, "wake_delivery", False):
+        return []
     text = getattr(event, "text", None)
     if not text:
         return []

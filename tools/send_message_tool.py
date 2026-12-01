@@ -588,6 +588,11 @@ def _handle_send(args, mirror_role=""):
                 message_type=MessageType.TEXT,
                 source=source,
                 internal=False,
+                # Agent wake delivery: never re-scan for mentions. The
+                # envelope names the sender ("Incoming message from X"), so a
+                # re-scan re-wakes X and the two agents ping-pong forever
+                # (2026-12-01 storm). Not ``internal`` — that is user-facing.
+                wake_delivery=True,
             )
             try:
                 _ra(adapter.handle_message(synth_event))
