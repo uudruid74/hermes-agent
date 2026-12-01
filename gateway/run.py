@@ -11508,7 +11508,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanStartupSyncMixin, Ga
         # never block or crash boot; each session goes through the exact
         # production /compress path. Config: compression.restart.* in
         # config.yaml (enabled/min_tokens/max_sessions/budget_seconds/
-        # cooldown_s). Never posts to user chats — log line only.
+        # cooldown_s). Per-session 🗜️ summaries post to each session's own
+        # chat and one report line goes to the home channel (Evan
+        # 2026-12-01: never keep compression a secret).
         try:
             from gateway.restart_compress import restart_compress_task
 

@@ -16,9 +16,13 @@ Design (Zephyr, 2026-12-01):
 - Selection: open (not ended, not suspended) sessions with >=4 messages
   whose token estimate exceeds the configured floor. The floor keeps LLM
   cost proportional to value — tiny sessions aren't worth a compressor call.
-- NEVER posts to user chats: results go to the log only. The inner handler
-  only returns a string; it does not send messages itself. If the profile
-  has a home channel configured, ONE summary line is posted there.
+- VISIBILITY (Evan 2026-12-01: "I have to see it and know it happened. Do
+  not keep it a secret"): every compressed session posts the same 🗜️
+  summary the manual /compress path returns to the chat where that session
+  lives, prefixed with the profile name — exact parity with /compress-all.
+  Failures to POST are contained (logged, never raised) and never undo the
+  compression. A sweep report line also goes to the profile's home channel
+  when one is configured.
 """
 
 from __future__ import annotations
@@ -136,21 +140,23 @@ def _candidate_entries(runner) -> list:
 async def _compress_one(runner, entry, *, min_tokens: int) -> tuple:
     """Compress one session via the production /compress path.
 
-    Returns ``(session_key, outcome)`` where outcome is "compressed",
-    "skipped", or "failed:<msg>".
+    Returns ``(session_key, outcome, result_text)`` where outcome is
+    "compressed", "skipped", or "failed:<msg>" and result_text is the
+    handler's return string (the same 🗜️ summary a manual /compress shows
+    the user) when outcome == "compressed", else the outcome text / None.
     """
     session_key = entry.session_key
 
     history = await runner.async_session_store.load_transcript(entry.session_id)
     if not history or len(history) < 4:
-        return session_key, "skipped"
+        return session_key, "skipped", None
 
     from agent.model_metadata import estimate_messages_tokens_rough
 
     msgs = [m for m in history if m.get("role") in {"user", "assistant", "tool"}]
     approx_tokens = estimate_messages_tokens_rough(msgs)
     if approx_tokens < min_tokens:
-        return session_key, "skipped"
+        return session_key, "skipped", None
 
     # Synthesize the exact event shape the manual handler expects. "here 2"
     # keeps the last two exchanges verbatim — recent context survives, the
@@ -159,14 +165,14 @@ async def _compress_one(runner, entry, *, min_tokens: int) -> tuple:
     try:
         result = await runner._handle_compress_command_inner(event)  # noqa: SLF001
     except Exception as exc:  # noqa: BLE001 — per-session containment
-        return session_key, f"failed:{exc}"
+        return session_key, f"failed:{exc}", None
 
     lowered = (result or "").lower()
     if "nothing to do" in lowered or "not enough" in lowered:
-        return session_key, "skipped"
+        return session_key, "skipped", None
     if "failed" in lowered or "error" in lowered or "unable" in lowered:
-        return session_key, f"failed:{(result or '')[:160]}"
-    return session_key, "compressed"
+        return session_key, f"failed:{(result or '')[:160]}", None
+    return session_key, "compressed", result
 
 
 def _cooldown_active(marker_path: Optional[str], cooldown_s: float) -> bool:
@@ -230,10 +236,16 @@ async def run_restart_compress_sweep(runner, config_raw: Optional[dict] = None) 
             except Exception:
                 logger.debug("restart-compress: liveness check failed", exc_info=True)
 
-            _key, outcome = await _compress_one(runner, entry, min_tokens=cfg["min_tokens"])
+            _key, outcome, vis_result = await _compress_one(
+                runner, entry, min_tokens=cfg["min_tokens"]
+            )
             if outcome == "compressed":
                 report.compressed += 1
                 logger.info("restart-compress: compressed %s", _key)
+                # Visibility (Evan 2026-12-01): post the same 🗜️ summary the
+                # manual command produces to the session's own chat. The
+                # compression stands regardless of whether the post lands.
+                await _post_session_visibility(runner, entry, vis_result)
             elif outcome == "skipped":
                 report.skipped += 1
             else:
@@ -258,6 +270,125 @@ def _stamp_marker(marker_path: Optional[str]) -> None:
         logger.debug("restart-compress: could not stamp cooldown marker", exc_info=True)
 
 
+def _profile_name() -> str:
+    """Display name for fleet-prefixed posts (parity with /compress-all)."""
+    return (
+        os.environ.get("HERMES_AGENT_NAME")
+        or os.environ.get("HERMES_PROFILE")
+        or "agent"
+    )
+
+
+def _session_visibility_line(result: Optional[str]) -> str:
+    """Build the per-session visible post from the inner handler's result.
+
+    The sweep gets the SAME string the manual /compress command returns to
+    the user, so the user sees identical output whether they typed the
+    command or the boot sweep did the work. Prefix with the profile name so
+    fleet members are distinguishable, exactly like /compress-all replies.
+    """
+    text = (result or "").strip() or "🗜️ restart compression ran (no detail returned)"
+    return f"[{_profile_name()}] {text}"
+
+
+async def _post_session_visibility(runner, entry, result: Optional[str]) -> bool:
+    """Post the compression summary to the session's own chat.
+
+    Best-effort and fully contained: a missing adapter, a disconnected
+    platform, or a send failure is logged and swallowed — it must never
+    raise into the sweep (the compression already happened and stands)
+    and must never block or crash boot. Returns True when a post went out.
+    """
+    origin = getattr(entry, "origin", None)
+    platform = getattr(origin, "platform", None)
+    chat_id = getattr(origin, "chat_id", None)
+    if platform is None or not chat_id:
+        return False
+
+    adapters = getattr(runner, "adapters", None) or {}
+    adapter = adapters.get(platform) if hasattr(adapters, "get") else None
+    if adapter is None:
+        logger.info(
+            "restart-compress: no adapter for %s; summary not posted", platform
+        )
+        return False
+
+    message = _session_visibility_line(result)
+    metadata = None
+    try:
+        build_meta = getattr(runner, "_thread_metadata_for_target", None)
+        if callable(build_meta):
+            thread_id = getattr(origin, "thread_id", None)
+            metadata = build_meta(platform, chat_id, thread_id, adapter=adapter)
+    except Exception:
+        logger.debug("restart-compress: metadata build failed", exc_info=True)
+
+    try:
+        await adapter.send(str(chat_id), message, metadata=metadata)
+        logger.info(
+            "restart-compress: posted summary to %s:%s", platform, chat_id
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001 — visibility is best-effort
+        logger.warning(
+            "restart-compress: summary post to %s:%s failed: %s",
+            platform,
+            chat_id,
+            exc,
+        )
+        return False
+
+
+async def _post_home_report(runner, report: RestartCompressReport) -> None:
+    """Post the single sweep report line to the profile's home channel.
+
+    Resolves the configured home channel per platform (same source the
+    startup notification uses) and sends one line. Best-effort: no home
+    channel configured, missing adapter, or send trouble means the report
+    stays log-only. Never raises.
+    """
+    try:
+        line = f"[{_profile_name()}] {report.line()}"
+        config = getattr(runner, "config", None)
+        platforms = getattr(config, "platforms", None) or {}
+        adapters = getattr(runner, "adapters", None) or {}
+        posted = False
+        for platform, platform_cfg in platforms.items():
+            home = getattr(platform_cfg, "home_channel", None)
+            chat_id = getattr(home, "chat_id", None) if home else None
+            if not chat_id:
+                continue
+            adapter = adapters.get(platform) if hasattr(adapters, "get") else None
+            if adapter is None:
+                continue
+            metadata = None
+            build_meta = getattr(runner, "_thread_metadata_for_target", None)
+            if callable(build_meta):
+                try:
+                    metadata = build_meta(
+                        platform,
+                        chat_id,
+                        getattr(home, "thread_id", None),
+                        adapter=adapter,
+                    )
+                except Exception:
+                    logger.debug("restart-compress: report metadata build failed", exc_info=True)
+            try:
+                await adapter.send(str(chat_id), line, metadata=metadata)
+                posted = True
+            except Exception as exc:  # noqa: BLE001 — best-effort
+                logger.warning(
+                    "restart-compress: home report post to %s:%s failed: %s",
+                    platform,
+                    chat_id,
+                    exc,
+                )
+        if not posted:
+            logger.info("restart-compress: no reachable home channel for report line")
+    except Exception:  # noqa: BLE001 — report delivery is best-effort
+        logger.debug("restart-compress: home report post skipped", exc_info=True)
+
+
 async def restart_compress_task(runner, delay_s: float = 5.0) -> None:
     """Settle-after-boot wrapper: wait, sweep, log the report line."""
     await asyncio.sleep(delay_s)
@@ -271,3 +402,6 @@ async def restart_compress_task(runner, delay_s: float = 5.0) -> None:
         logger.debug("restart-compress: config load failed; using defaults", exc_info=True)
     report = await run_restart_compress_sweep(runner, config_raw)
     logger.info(report.line())
+    # Visibility (Evan 2026-12-01): one report line to the profile's home
+    # channel so the user sees that the boot sweep ran and what it did.
+    await _post_home_report(runner, report)

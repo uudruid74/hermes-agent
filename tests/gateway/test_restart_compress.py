@@ -2,8 +2,12 @@
 
 Covers (Evan 2026-12-01 directive): every open fat session owned by the
 gateway is compressed once on gateway restart, via the exact production
-/compress path, without touching user chats and without ever blocking or
-crashing boot.
+/compress path, without ever blocking or crashing boot.
+
+VISIBILITY (Evan 2026-12-01: "I have to see it and know it happened. Do
+not keep it a secret"): each compressed session posts the same 🗜️ summary
+the manual /compress path returns to the chat where that session lives,
+and one report line goes to the profile's home channel.
 """
 
 import asyncio
@@ -238,14 +242,14 @@ def test_sweep_stamps_marker_for_next_boot(tmp_path):
 def test_compress_one_skips_when_nothing_to_do():
     entry = _make_entry("k", "s", last_prompt=999999)
     runner = _make_runner([], inner_result="Nothing to do — context already lean.")
-    key, outcome = asyncio.run(_compress_one(runner, entry, min_tokens=8000))
+    key, outcome, _vis = asyncio.run(_compress_one(runner, entry, min_tokens=8000))
     assert outcome == "skipped"
 
 
 def test_compress_one_classifies_failure_text():
     entry = _make_entry("k", "s", last_prompt=999999)
     runner = _make_runner([], inner_result="Compression failed: provider timeout")
-    key, outcome = asyncio.run(_compress_one(runner, entry, min_tokens=8000))
+    key, outcome, _vis = asyncio.run(_compress_one(runner, entry, min_tokens=8000))
     assert outcome.startswith("failed:")
 
 
@@ -260,7 +264,7 @@ def test_compress_one_success_and_event_shape():
 
     runner = _make_runner([])
     runner._handle_compress_command_inner = _spy_inner
-    key, outcome = asyncio.run(_compress_one(runner, entry, min_tokens=8000))
+    key, outcome, _vis = asyncio.run(_compress_one(runner, entry, min_tokens=8000))
     assert outcome == "compressed"
     assert key == "k"
     # Boundary-aware manual form, targeting the session's own origin
@@ -278,7 +282,7 @@ def test_compress_one_skips_short_transcripts():
     runner.session_store.load_transcript = _short
     # The async facade caches nothing; force it to re-wrap the patched store
     runner._async_session_store = None
-    key, outcome = asyncio.run(_compress_one(runner, entry, min_tokens=8000))
+    key, outcome, _vis = asyncio.run(_compress_one(runner, entry, min_tokens=8000))
     assert outcome == "skipped"
 
 
@@ -297,3 +301,129 @@ def test_task_wrapper_runs_sweep_and_stamps_marker(tmp_path):
     runner._hermes_home = str(tmp_path)
     asyncio.run(restart_compress_task(runner, delay_s=0))
     assert (tmp_path / ".restart_compress_ran").exists()
+
+
+# ---------------------------------------------------------------------------
+# Visibility (Evan 2026-12-01: "I have to see it and know it happened")
+# ---------------------------------------------------------------------------
+
+class _RecordingAdapter:
+    """Stand-in adapter capturing send() calls."""
+
+    def __init__(self):
+        self.sent = []
+
+    async def send(self, chat_id, text, metadata=None):
+        self.sent.append((chat_id, text, metadata))
+        return None
+
+
+def _visibility_runner(entries, *, home_chat=None, adapter=None):
+    runner = _make_runner(entries)
+    runner.adapters = {Platform.TELEGRAM: adapter or _RecordingAdapter()}
+
+    def _meta(platform, chat_id, thread_id, adapter=None, **kw):
+        return {"thread_id": thread_id} if thread_id else None
+
+    runner._thread_metadata_for_target = _meta
+
+    from types import SimpleNamespace
+    if home_chat is not None:
+        home = SimpleNamespace(chat_id=home_chat, thread_id=None)
+        runner.config = SimpleNamespace(
+            platforms={Platform.TELEGRAM: SimpleNamespace(home_channel=home)}
+        )
+    else:
+        runner.config = SimpleNamespace(platforms={})
+    return runner
+
+
+def test_sweep_posts_summary_to_each_compressed_session_chat():
+    fat = _make_entry("topic6", "s1", last_prompt=100000)
+    adapter = _RecordingAdapter()
+    runner = _visibility_runner([fat], adapter=adapter)
+
+    report = asyncio.run(run_restart_compress_sweep(runner))
+    assert report.compressed == 1
+    # One visibility post, to the session's own chat, profile-prefixed,
+    # carrying the exact string the manual /compress path returns.
+    assert len(adapter.sent) == 1
+    chat_id, text, _meta = adapter.sent[0]
+    assert chat_id == "c1"
+    assert text.startswith("[")
+    assert "Compressed 45,123 → 12,000 tokens" in text
+
+
+def test_sweep_posts_report_line_to_home_channel():
+    fat = _make_entry("fat", "s1", last_prompt=100000)
+    adapter = _RecordingAdapter()
+    runner = _visibility_runner([fat], home_chat="homechat", adapter=adapter)
+
+    report = asyncio.run(run_restart_compress_sweep(runner))
+    assert report.compressed >= 1
+    # The task wrapper fires the home report after the sweep.
+    from gateway.restart_compress import _post_home_report
+
+    asyncio.run(_post_home_report(runner, report))
+    home_sends = [s for s in adapter.sent if s[0] == "homechat"]
+    assert len(home_sends) == 1
+    assert "1/1 compressed" in home_sends[0][1]
+
+
+def test_visibility_post_failure_never_breaks_sweep():
+    fat = _make_entry("boom", "s1", last_prompt=100000)
+
+    class _ExplodingAdapter(_RecordingAdapter):
+        async def send(self, chat_id, text, metadata=None):
+            raise RuntimeError("telegram down")
+
+    adapter = _ExplodingAdapter()
+    runner = _visibility_runner([fat], adapter=adapter)
+
+    report = asyncio.run(run_restart_compress_sweep(runner))
+    # Compression succeeded and is reported; the post failure is contained.
+    assert report.compressed == 1
+    assert report.failed == 0
+
+
+def test_no_adapter_means_log_only_not_crash():
+    fat = _make_entry("fat", "s1", last_prompt=100000)
+    runner = _make_runner([fat])
+    runner.adapters = {}  # platform never connected
+
+    report = asyncio.run(run_restart_compress_sweep(runner))
+    assert report.compressed == 1  # compression stands, post silently skipped
+
+
+def test_skipped_sessions_get_no_visibility_post():
+    thin = _make_entry("thin", "s1", last_prompt=100)
+    adapter = _RecordingAdapter()
+    runner = _visibility_runner([thin], adapter=adapter)
+
+    report = asyncio.run(run_restart_compress_sweep(runner))
+    assert report.compressed == 0
+    assert adapter.sent == []
+
+
+def test_visibility_line_prefixes_profile():
+    import gateway.restart_compress as rc
+
+    old = {k: os.environ.get(k) for k in ("HERMES_AGENT_NAME", "HERMES_PROFILE")}
+    try:
+        os.environ["HERMES_AGENT_NAME"] = "zephyr"
+        os.environ.pop("HERMES_PROFILE", None)
+        assert rc._session_visibility_line("🗜️ done") == "[zephyr] 🗜️ done"
+        os.environ.pop("HERMES_AGENT_NAME", None)
+        os.environ["HERMES_PROFILE"] = "neo"
+        assert rc._session_visibility_line("🗜️ done") == "[neo] 🗜️ done"
+        os.environ.pop("HERMES_PROFILE", None)
+        assert (
+            rc._session_visibility_line("")
+            == "[agent] 🗜️ restart compression ran (no detail returned)"
+        )
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
