@@ -11501,6 +11501,26 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanStartupSyncMixin, Ga
         self._schedule_resume_pending_sessions()
         await self._finish_startup_restore()
 
+        # Boot-time context compression sweep (Evan 2026-12-01): a gateway
+        # restart is a stopping point — compress every open fat session so
+        # prefill after restart is cheap. Runs AFTER startup restore (resume/
+        # redelivery always win), as a supervised background task so it can
+        # never block or crash boot; each session goes through the exact
+        # production /compress path. Config: compression.restart.* in
+        # config.yaml (enabled/min_tokens/max_sessions/budget_seconds/
+        # cooldown_s). Never posts to user chats — log line only.
+        try:
+            from gateway.restart_compress import restart_compress_task
+
+            self._spawn_supervised(
+                lambda: restart_compress_task(self, delay_s=5.0),
+                "restart_compress_sweep",
+                restart=False,
+            )
+            logger.info("restart-compress: boot sweep scheduled (5s settle)")
+        except Exception:
+            logger.debug("restart-compress: failed to schedule boot sweep", exc_info=True)
+
         # Drain any recovered process watchers (from crash recovery checkpoint)
         try:
             from tools.process_registry import process_registry
