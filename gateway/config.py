@@ -891,6 +891,13 @@ class GatewayConfig:
 
     # User-defined quick commands (slash commands that bypass the agent loop)
     quick_commands: Dict[str, Any] = field(default_factory=dict)
+
+    # Agent mention/alias translation table (handle → profile). Consumed by
+    # gateway/mention_aliases.py: inbound wire handles translate to canonical
+    # profile names for session records; canonical names translate back to
+    # wire handles at the transport boundary. Built-in fleet defaults apply
+    # when a handle has no config entry. (Phase 2, t_4aacbaac.)
+    agent_aliases: Dict[str, str] = field(default_factory=dict)
     
     # Storage paths
     sessions_dir: Path = field(default_factory=lambda: get_hermes_home() / "sessions")
@@ -1062,6 +1069,7 @@ class GatewayConfig:
             },
             "reset_triggers": self.reset_triggers,
             "quick_commands": self.quick_commands,
+            "agent_aliases": self.agent_aliases,
             "sessions_dir": str(self.sessions_dir),
             "write_sessions_json": self.write_sessions_json,
             "always_log_local": self.always_log_local,
@@ -1120,6 +1128,15 @@ class GatewayConfig:
         quick_commands = data.get("quick_commands", {})
         if not isinstance(quick_commands, dict):
             quick_commands = {}
+
+        agent_aliases = data.get("agent_aliases", {})
+        if not isinstance(agent_aliases, dict):
+            agent_aliases = {}
+        nested_gateway_aliases = None
+        if isinstance(data.get("gateway"), dict):
+            nested_gateway_aliases = data["gateway"].get("agent_aliases")
+        if not agent_aliases and isinstance(nested_gateway_aliases, dict):
+            agent_aliases = nested_gateway_aliases
 
         stt_enabled = data.get("stt_enabled")
         if stt_enabled is None:
@@ -1198,6 +1215,7 @@ class GatewayConfig:
             reset_by_platform=reset_by_platform,
             reset_triggers=data.get("reset_triggers", ["/new", "/reset"]),
             quick_commands=quick_commands,
+            agent_aliases=agent_aliases,
             sessions_dir=sessions_dir,
             write_sessions_json=_coerce_bool(data.get("write_sessions_json"), True),
             always_log_local=_coerce_bool(data.get("always_log_local"), True),
