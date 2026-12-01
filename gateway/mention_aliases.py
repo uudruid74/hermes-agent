@@ -85,6 +85,7 @@ class AliasRegistry:
 
     _canonical_re: Optional[re.Pattern] = field(default=None, init=False, repr=False)
     _platform_re: Optional[re.Pattern] = field(default=None, init=False, repr=False)
+    _mention_re: Optional[re.Pattern] = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         # Normalize handles; drop empty and non-string junk.
@@ -101,6 +102,7 @@ class AliasRegistry:
         self.profiles = frozenset(self.profiles) or frozenset(self.profile_to_handle.values())
         self._canonical_re = self._build_canonical_re()
         self._platform_re = self._build_platform_re()
+        self._mention_re = self._build_mention_re()
 
     # -- construction --------------------------------------------------
 
@@ -154,12 +156,12 @@ class AliasRegistry:
     # -- matching -------------------------------------------------------
 
     def _build_canonical_re(self) -> Optional[re.Pattern]:
-        # One alternation over handles AND profile names, longest first. The
-        # optional leading '@' covers Telegram-style profile mentions
-        # ('@Gopher'); handles carry their own optional '@'. Whole-word
-        # boundaries on both sides.
+        # One alternation over handles AND every known profile name, longest
+        # first. The optional leading '@' covers Telegram-style profile
+        # mentions ('@Gopher'); handles carry their own optional '@'.
+        # Whole-word boundaries on both sides.
         tokens = sorted(
-            set(self.handle_to_profile) | set(self.profile_to_handle),
+            set(self.handle_to_profile) | set(self.profiles),
             key=len,
             reverse=True,
         )
@@ -174,6 +176,19 @@ class AliasRegistry:
             return None
         alt = "|".join(_escape_regex(p) for p in profiles)
         return re.compile(rf"(?<![\w@])({alt})(?!\w)", re.IGNORECASE)
+
+    def _build_mention_re(self) -> Optional[re.Pattern]:
+        """All known profile names — the mention scan regex (post-canonical).
+
+        ``to_canonical`` leaves canonical text bare of '@', so the scan only
+        needs plain whole-word profile names, including profiles without a
+        wire handle (they are still mentionable).
+        """
+        profiles = sorted(self.profiles, key=len, reverse=True)
+        if not profiles:
+            return None
+        alt = "|".join(_escape_regex(p) for p in profiles)
+        return re.compile(rf"(?<![\w])({alt})(?!\w)", re.IGNORECASE)
 
     # -- translation ----------------------------------------------------
 
@@ -193,7 +208,7 @@ class AliasRegistry:
             prof = self.handle_to_profile.get(token)
             if prof:
                 return prof
-            if token in self.profile_to_handle:
+            if token in self.profiles:
                 return token
             return m.group(0)
 
@@ -226,8 +241,8 @@ class AliasRegistry:
             return []
         canonical = self.to_canonical(text)
         seen: list[str] = []
-        if self._platform_re is not None:
-            for m in self._platform_re.finditer(canonical):
+        if self._mention_re is not None:
+            for m in self._mention_re.finditer(canonical):
                 prof = m.group(1).lower()
                 if prof not in seen:
                     seen.append(prof)

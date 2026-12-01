@@ -63,6 +63,67 @@ def _is_kimi_provider(agent) -> bool:
     return provider in {"kimi-coding", "kimi-coding-cn"}
 
 
+def _validate_listen_prompt(prompt: str, agent_name: str) -> tuple[Optional[str], list[str]]:
+    """Validate a listen prompt against the phase-2 rules.
+
+    Returns (error, mentioned_profiles). Rules (Evan 2026-12-01):
+    - the prompt must @-mention at least ONE other agent;
+    - mentioning the CALLING agent is an error listing the known profiles.
+    """
+    mentioned: list[str] = []
+    profiles: set[str] = set()
+    from gateway.mention_aliases import AliasRegistry
+
+    try:
+        from gateway.mention_aliases import load_registry
+
+        registry = load_registry()
+        mentioned = registry.mentions(prompt)
+        profiles = set(registry.profiles) or set(registry.profile_to_handle)
+    except Exception:
+        registry = AliasRegistry.from_config()
+        mentioned = registry.mentions(prompt)
+        profiles = set(registry.profiles) or set(registry.profile_to_handle)
+    if not mentioned:
+        return (
+            "listen prompt must @-mention at least one other agent "
+            "(e.g. '@gopher').",
+            [],
+        )
+    self_lower = agent_name.strip().lower()
+    if self_lower in mentioned:
+        known = ", ".join(sorted(profiles)) or "(none known)"
+        return (
+            f"listen prompt mentions the calling agent ({agent_name}) — that "
+            f"is an error. Known profiles: {known}",
+            [],
+        )
+    return None, mentioned
+
+
+def _current_board_slug() -> str:
+    """Resolve the ambient board slug for AIC storage."""
+    slug = (os.environ.get("HERMES_KANBAN_BOARD") or "").strip()
+    return slug or "default"
+
+
+def _store_agent_in_charge(board_slug: str, agent_name: str) -> str:
+    """Persist the Agent-In-Charge on the shared project (board) record."""
+    key = f"aic:{board_slug}"
+    try:
+        from hermes_cli.kanban_db import connect
+
+        conn = connect()
+        with conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO board_state (key, value) VALUES (?, ?)",
+                (key, agent_name),
+            )
+        return key
+    except Exception as exc:
+        return f"aic store failed ({exc})"
+
+
 def _get_session_task_id(agent) -> Optional[str]:
     """Read task_id from session state.db."""
     session_id = getattr(agent, "session_id", None) or os.environ.get("HERMES_SESSION_ID")
@@ -106,6 +167,7 @@ def set_session_tool(
     note: Optional[str] = None,
     temperature: Optional[float] = None,
     ego: Optional[str] = None,
+    listen: Optional[str] = None,
 ) -> str:
     """Set one or more session-level metadata values."""
     changes = []
@@ -244,6 +306,24 @@ def set_session_tool(
         if comment_parts:
             _comment_on_task(task_id, agent_name, "; ".join(comment_parts))
 
+    # ── listen → Agent-In-Charge (phase 2, t_4aacbaac step 5) ──
+    listen_changes = []
+    if listen is not None:
+        error, mentioned = _validate_listen_prompt(listen, agent_name)
+        if error:
+            listen_changes.append(f"listen: rejected — {error}")
+        else:
+            board_slug = _current_board_slug()
+            stored = _store_agent_in_charge(board_slug, agent_name)
+            changes.append(
+                f"listen: AIC={agent_name} on board '{board_slug}' "
+                f"(stored key {stored}); mentioned: {', '.join(mentioned)}"
+            )
+            # Post the prompt to the current topic — the outbound send path
+            # fires the mention wakes (step 4).
+            _post_to_session_chat(agent, listen)
+    changes.extend(listen_changes)
+
     # ── Params echo (Evan, 2026-09-21): the tool result itself carries a copy
     # of every argument passed, so the user can see what is being set. ──
     params = {}
@@ -255,6 +335,8 @@ def set_session_tool(
         params["ego"] = ego
     if note is not None:
         params["note"] = note if len(note) <= 300 else note[:297] + "..."
+    if listen is not None:
+        params["listen"] = listen if len(listen) <= 300 else listen[:297] + "..."
 
     # ── In-process system message to the user's chat (Evan, 2026-09-21) ──
     # Deliver the params copy as a PERSISTED chat message via the live
@@ -268,17 +350,13 @@ def set_session_tool(
     return json.dumps({"params": params, "changes": changes})
 
 
-def _send_params_system_message(agent, params: dict) -> None:
-    """Deliver the set_session params echo as a chat system message.
+def _post_to_session_chat(agent, message: str) -> None:
+    """Post ``message`` to the caller's current chat/topic via the live
+    gateway adapter (in-process, best-effort, never raises).
 
-    Uses the live gateway adapter directly (in-process) when the session
-    context carries a platform + chat destination. The coroutine is scheduled
-    on the gateway's event loop (worker threads have no running loop and the
-    adapter's bot object is bound to the gateway loop), never created fresh —
-    a new loop fails with 'Event bound to a different event loop'.
-    Never raises.
+    Used by the listen command (phase 2) and the set_session params echo.
     """
-    if not params:
+    if not message:
         return
     try:
         import asyncio
@@ -289,11 +367,6 @@ def _send_params_system_message(agent, params: dict) -> None:
 
         platform_name = get_session_env("HERMES_SESSION_PLATFORM", "").strip()
         chat_id = get_session_env("HERMES_SESSION_CHAT_ID", "").strip()
-        # Topic anchoring (Evan 2026-12-01: "your session notes are appearing
-        # in general instead of here — let's keep those in the current
-        # session"): the echo follows the session's thread when the env
-        # carries one. Without it the send posted to the chat ROOT (General),
-        # not the topic the session lives in.
         thread_id = get_session_env("HERMES_SESSION_THREAD_ID", "").strip()
         if not platform_name or not chat_id:
             return
@@ -311,13 +384,6 @@ def _send_params_system_message(agent, params: dict) -> None:
         if adapter is None:
             return
 
-        msg = "📝 set_session: " + " | ".join(
-            f"{k}: {v}" for k, v in params.items()
-        )
-
-        # Schedule on the gateway's own loop — the adapter's HTTP client and
-        # locks live there. Fall back to a fresh loop only when the gateway
-        # loop is unavailable (non-gateway hosts).
         loop = None
         try:
             loop = asyncio.get_running_loop()
@@ -325,16 +391,34 @@ def _send_params_system_message(agent, params: dict) -> None:
             loop = getattr(runner, "_gateway_loop", None)
         if loop is not None and not loop.is_closed():
             safe_schedule_threadsafe(
-                adapter.send(chat_id, msg, metadata=send_metadata), loop,
+                adapter.send(chat_id, message, metadata=send_metadata), loop,
                 logger=None,
-                log_message="set_session params system message failed",
+                log_message="session chat post failed",
             )
         else:
             from model_tools import _run_async
 
-            _run_async(adapter.send(chat_id, msg, metadata=send_metadata))
+            _run_async(adapter.send(chat_id, message, metadata=send_metadata))
     except Exception:
         pass
+
+
+def _send_params_system_message(agent, params: dict) -> None:
+    """Deliver the set_session params echo as a chat system message.
+
+    Uses the live gateway adapter directly (in-process) when the session
+    context carries a platform + chat destination. The coroutine is scheduled
+    on the gateway's event loop (worker threads have no running loop and the
+    adapter's bot object is bound to the gateway loop), never created fresh —
+    a new loop fails with 'Event bound to a different event loop'.
+    Never raises.
+    """
+    if not params:
+        return
+    msg = "📝 set_session: " + " | ".join(
+        f"{k}: {v}" for k, v in params.items()
+    )
+    _post_to_session_chat(agent, msg)
 
 
 # --- Schema ---
@@ -350,7 +434,10 @@ SET_SESSION_SCHEMA = {
         "Pass 'ego' to set your emotional state: one of "
         "[poor, low, normal, happy, loved], or a numeric delta in "
         "[-1.0, 1.0] (clamped and rounded to the nearest 0.5). "
-        "System computes deltas automatically."
+        "System computes deltas automatically. "
+        "Pass 'listen' with a prompt that @-mentions at least one OTHER agent "
+        "to appoint yourself Agent-In-Charge and post the prompt to this "
+        "topic; mentioned agents are woken per message (phase 2)."
     ),
     "parameters": {
         "type": "object",
@@ -376,6 +463,14 @@ SET_SESSION_SCHEMA = {
                 ],
                 "description": "Emotional state: one of [poor, low, normal, happy, loved] or a numeric delta in [-1.0, 1.0]. System computes deltas."
             },
+            "listen": {
+                "type": "string",
+                "description": (
+                    "Prompt that @-mentions at least one OTHER agent; appoints "
+                    "the caller Agent-In-Charge and posts the prompt to the "
+                    "current topic so mentioned agents wake (phase 2)."
+                ),
+            },
         },
     },
 }
@@ -395,6 +490,7 @@ registry.register(
         note=args.get("note"),
         temperature=args.get("temperature"),
         ego=args.get("ego"),
+        listen=args.get("listen"),
     ),
     emoji="📝",
 )
