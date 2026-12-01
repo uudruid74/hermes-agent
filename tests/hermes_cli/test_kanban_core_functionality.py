@@ -1021,7 +1021,7 @@ def _make_create_ns(**overrides):
     return ns
 
 
-def test_cli_create_env_origin_uses_durable_session_id(
+def test_cli_create_env_origin_prefers_chat_coordinates(
     kanban_home, monkeypatch
 ):
     from hermes_cli import kanban as kb_cli
@@ -1040,9 +1040,12 @@ def test_cli_create_env_origin_uses_durable_session_id(
     assert kb_cli._cmd_create(_make_create_ns()) == 0
 
     assert captured == {
-        "platform": "session",
-        "chat_id": "20260921_012345_abcdef",
+        "platform": "telegram",
+        "chat_id": "123",
+        "thread_id": "",
+        "chat_type": "",
         "profile": (os.environ.get("USERNAME") or "").strip(),
+        "allow_non_session": True,
         "overwrite": False,
     }
 

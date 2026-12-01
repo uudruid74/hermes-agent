@@ -1426,6 +1426,14 @@ def _store_task_origin(
     ``session_notices`` queue. The marker is a system comment, so it
     survives everything else.
 
+    CHAT COORDINATES WIN over the session pointer (Evan 2026-12-01,
+    t_be42546e): a task created inside a topic session must wake the
+    worker INTO that topic. Coordinates are taken from the creating
+    session's env (the same source the plan path uses), stored as
+    ``platform:chat_id:thread_id`` — never a session id, which goes
+    stale. The session pointer is only the fallback when no chat
+    coordinates are available (headless CLI/cron).
+
     The notification-subscription half this function used to have
     (TUI-only ``kanban_notify_subs`` rows) was removed with that table
     (2026-11-17, t_80386714): the TUI poller now drains origin-routed
@@ -1438,12 +1446,29 @@ def _store_task_origin(
     try:
         from hermes_cli import kanban_db as _kb
 
-        _kb.store_origin_routing(
-            conn, task_id=task_id,
-            platform="session", chat_id=origin_session_id or "",
-            profile=(os.environ.get("USERNAME") or "").strip(),
-            overwrite=True,
-        )
+        platform = os.environ.get("HERMES_SESSION_PLATFORM", "").strip()
+        chat_id = os.environ.get("HERMES_SESSION_CHAT_ID", "").strip()
+        if platform and chat_id:
+            # Coordinate-anchored origin: the wake lands in the chat/topic
+            # where the task was created. allow_non_session=True — these
+            # env vars are set BY the gateway for this exact conversation.
+            _kb.store_origin_routing(
+                conn, task_id=task_id,
+                platform=platform, chat_id=chat_id,
+                thread_id=os.environ.get("HERMES_SESSION_THREAD_ID", "").strip(),
+                chat_type=os.environ.get("HERMES_SESSION_CHAT_TYPE", "").strip(),
+                profile=(os.environ.get("USERNAME") or "").strip(),
+                allow_non_session=True,
+                overwrite=True,
+            )
+            return
+        if origin_session_id:
+            _kb.store_origin_routing(
+                conn, task_id=task_id,
+                platform="session", chat_id=origin_session_id or "",
+                profile=(os.environ.get("USERNAME") or "").strip(),
+                overwrite=True,
+            )
     except ValueError as exc:
         logger.warning("origin routing not stored for %s: %s", task_id, exc)
     except Exception as _exc:

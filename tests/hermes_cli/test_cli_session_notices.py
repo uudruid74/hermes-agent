@@ -129,7 +129,11 @@ def test_cli_implicit_origin_uses_env_bridge_chat_without_session(
     assert "refusing implicit channel origin" not in capsys.readouterr().err
 
 
-def test_cli_implicit_origin_uses_durable_session_id(monkeypatch):
+def test_cli_implicit_origin_prefers_chat_coordinates(monkeypatch):
+    """Evan 2026-12-01 (t_be42546e): CHAT COORDINATES win over the
+    session pointer — a CLI task created in a chat/topic stores
+    platform:chat_id:thread_id so the wake anchors the worker there.
+    The session id is only the fallback when no coordinates exist."""
     captured = {}
     monkeypatch.setenv("USERNAME", "neo")
     monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
@@ -144,9 +148,12 @@ def test_cli_implicit_origin_uses_durable_session_id(monkeypatch):
     kanban._store_cli_implicit_origin(object(), "t_test")
 
     assert captured == {
-        "platform": "session",
-        "chat_id": "20260921_010203_abcdef",
+        "platform": "telegram",
+        "chat_id": "8900123006",
+        "thread_id": "",
+        "chat_type": "",
         "profile": "neo",
+        "allow_non_session": True,
         "overwrite": False,
     }
 

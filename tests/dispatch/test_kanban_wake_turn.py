@@ -123,7 +123,7 @@ def _fire_wake(conn, monkeypatch):
     argv = calls[0]
     i = argv.index("send")
     assert argv[i + 1 : i + 5] == ["--task-id", tid, "-t", f"{WORKER}:{TOPIC}"]
-    assert argv[i + 5] == f"work kanban task {tid}"
+    assert argv[i + 5] == f"work kanban task {tid}: wake-task"
     wake_events = conn.execute(
         "SELECT * FROM task_events WHERE task_id = ? AND kind = 'wake_fired'",
         (tid,),

@@ -824,7 +824,8 @@ def _origin_for_task(task_id):
 
 def test_create_stores_origin_tui_scope(monkeypatch, worker_env):
     """A create from a TUI-scoped session stores origin routing; no
-    subscription machinery is involved (the table is gone)."""
+    subscription machinery is involved (the table is gone). TUI/headless
+    sessions have no chat coordinates, so the session pointer is stored."""
     monkeypatch.delenv("HERMES_SESSION_PLATFORM", raising=False)
     monkeypatch.delenv("HERMES_SESSION_CHAT_ID", raising=False)
     monkeypatch.setenv("HERMES_SESSION_KEY", "tui-session-key")
@@ -850,7 +851,8 @@ def test_create_stores_origin_tui_scope(monkeypatch, worker_env):
 
 def test_chat_sessions_get_origin_still(monkeypatch, worker_env):
     """Chat-platform sessions get delivery via the wake/origin path — same
-    origin marker, no subscription row."""
+    origin marker, no subscription row. Coordinates (telegram/chat-42)
+    are stored, not the session pointer (Evan 2026-12-01, t_be42546e)."""
     monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
     monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "chat-42")
     monkeypatch.setenv("HERMES_SESSION_KEY", "tui-session-key")
@@ -868,12 +870,14 @@ def test_chat_sessions_get_origin_still(monkeypatch, worker_env):
 
     created_origin = _origin_for_task(result["task_id"])
     assert created_origin is not None
-    assert created_origin["platform"] == "session"
-    assert created_origin["chat_id"] == "20260921_010203_abcdef"
+    assert created_origin["platform"] == "telegram"
+    assert created_origin["chat_id"] == "chat-42"
 
 
 def test_create_retargets_existing_origin(monkeypatch, worker_env):
-    """An idempotent re-dispatch must route notices to its request origin."""
+    """An idempotent re-dispatch must route notices to its request origin —
+    which, under the coordinate law (Evan 2026-12-01, t_be42546e), is the
+    re-creating session's CHAT COORDINATES, not a session pointer."""
     monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
     monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "chat-42")
     monkeypatch.setenv("HERMES_SESSION_ID", "internal-child-session")
@@ -914,8 +918,8 @@ def test_create_retargets_existing_origin(monkeypatch, worker_env):
     assert result["task_id"] == task_id
     with kb.connect() as conn:
         assert kb.get_origin_routing(conn, task_id) == {
-            "platform": "session",
-            "chat_id": request_origin,
+            "platform": "telegram",
+            "chat_id": "chat-42",
             "thread_id": "",
             "chat_type": "",
             "profile": "test-worker",

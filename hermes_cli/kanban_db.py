@@ -11060,7 +11060,39 @@ def _make_wake_dispatch(
             return None
 
         origin = get_origin_routing(conn, task.id) or {}
-        if str(origin.get("chat_id") or "").strip():
+        origin_platform = str(origin.get("platform") or "").strip().lower()
+        origin_chat = str(origin.get("chat_id") or "").strip()
+        origin_thread = str(origin.get("thread_id") or "").strip()
+        # CHAT COORDINATES win (Evan 2026-12-01, t_be42546e): a task created
+        # inside a topic session stores platform:chat_id:thread_id — the wake
+        # must anchor the worker INTO that chat/topic, never the profile DM.
+        # Session-pointer origins (platform="session") carry no chat
+        # coordinates and fall through to the board route below.
+        if origin_platform and origin_platform != "session" and origin_chat:
+            target = f"{task.assignee}:{origin_platform}:{origin_chat}"
+            if origin_thread:
+                target = f"{target}:{origin_thread}"
+            return _launch_wake(target)
+        # Stale/empty coordinate fields: an origin marker that intends
+        # coordinates but cannot supply them (get_origin_routing tolerates
+        # only complete payloads, so a malformed/stale marker reads back as
+        # None) must NOT silently DM — log the fallback so the routing gap
+        # is visible, then fall through to the board route.
+        _escaped_marker = _ORIGIN_MARKER.replace("_", "\\_")
+        _marker_present = conn.execute(
+            "SELECT 1 FROM task_comments "
+            " WHERE task_id = ? AND author = 'system' AND body LIKE ? ESCAPE '\\' "
+            " LIMIT 1",
+            (task.id, f"{_escaped_marker}%"),
+        ).fetchone() is not None
+        _stale_marker = _marker_present and not origin
+        if _stale_marker:
+            _log.warning(
+                "wake fallback for %s: origin marker present but stale/empty "
+                "(platform=%r chat_id=%r thread_id=%r) — using board route",
+                task.id, origin_platform, origin_chat, origin_thread,
+            )
+        if origin_chat or origin_platform or _stale_marker:
             # Origin-routed task: the wake follows the board's wake route
             # (topic, or the assignee DM when the topic is unset). Boards
             # that never opted in keep the legacy spawn path.

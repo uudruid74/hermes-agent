@@ -142,14 +142,18 @@ def test_opted_in_board_dispatch_wakes_topic(wake_env, monkeypatch):
     assert kb.get_task(conn, tid).status == "running"
 
 
-def test_empty_topic_targets_agent_dm(wake_env, monkeypatch):
-    """"Empty topic -> the agent's DM (bare profile name), the only fallback."""
+def test_origin_coordinates_preferred_over_empty_topic_dm(wake_env, monkeypatch):
+    """Evan 2026-12-01 (t_be42546e): CHAT COORDINATES in the origin WIN
+    over the board's empty-topic DM fallback — a task created in a topic
+    must wake INTO that topic, never the agent's DM. The board topic map
+    is a fallback for coordinate-less origins, not a veto over explicit
+    coordinates."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import projects_db as pdb
 
     conn, pconn, _ = wake_env
     pdb.set_board_topic(pconn, "default", "")
-    tid = kb.create_task(conn, title="dm-me", assignee="test-worker")
+    tid = kb.create_task(conn, title="topic-created", assignee="test-worker")
     _record_origin(conn, tid)
     calls = _capture_wakes(monkeypatch)
 
@@ -158,17 +162,100 @@ def test_empty_topic_targets_agent_dm(wake_env, monkeypatch):
     assert len(calls) == 1
     argv = calls[0]
     i = argv.index("send")
+    # Coordinates win: assignee + platform:chat:thread, never bare DM.
+    assert argv[i + 1 : i + 5] == [
+        "--task-id", tid, "-t", "test-worker:telegram:-100123:42",
+    ]
+
+
+def test_default_board_without_coordinates_falls_back_to_dm(wake_env, monkeypatch):
+    """DM fallback applies ONLY to Default board tasks with no usable chat
+    coordinates (Evan's routing law) — a chatless/CLI-created task on
+    Default wakes the bare assignee (send_cmd expands to the DM)."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import projects_db as pdb
+
+    conn, pconn, _ = wake_env
+    pdb.set_board_topic(pconn, "default", "")
+    tid = kb.create_task(conn, title="dm-me", assignee="test-worker")
+    # NOTE: no _record_origin — coordinate-less by construction.
+    calls = _capture_wakes(monkeypatch)
+
+    kb.dispatch_once(conn)
+
+    # Two wakes fire for a chatless task: status-change + work-wake. Both
+    # target the bare assignee (DM), never a coordinate-anchored target.
+    assert len(calls) == 2
+    work_wake = [c for c in calls if any(a.startswith("work kanban task") for a in c)]
+    assert len(work_wake) == 1
+    argv = work_wake[0]
+    i = argv.index("send")
     # DM fallback = bare assignee (send_cmd expands it to the agent DM).
-    assert argv[i + 4] == "test-worker"
+    assert argv[i + 1 : i + 5] == [
+        "--task-id", tid, "-t", "test-worker",
+    ]
 
 
-def test_unmapped_board_keeps_legacy_spawn_for_origin_task(wake_env, monkeypatch):
-    """No mapping entry -> not opted in -> origin-carrying task keeps `_default_spawn`."""
+def test_stale_partial_coordinates_log_warning_and_use_board_route(
+    wake_env, monkeypatch, caplog
+):
+    """A stale/partial origin (chat_id without platform) logs an explicit
+    fallback warning — never a silent DM — then uses the board route."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import projects_db as pdb
+
+    conn, pconn, _ = wake_env
+    pdb.set_board_topic(pconn, "default", "telegram:-100123:42")
+    tid = kb.create_task(conn, title="stale-origin", assignee="test-worker")
+    import json as _json
+
+    conn.execute(
+        "INSERT INTO task_comments (task_id, author, body, created_at) "
+        "VALUES (?, 'system', ?, ?)",
+        (
+            tid,
+            kb._ORIGIN_MARKER
+            + _json.dumps({"platform": "", "chat_id": "-100123", "thread_id": ""}),
+            int(time.time()),
+        ),
+    )
+    conn.commit()
+    calls = _capture_wakes(monkeypatch)
+
+    kb.dispatch_once(conn)
+
+    work_wake = [c for c in calls if any(a.startswith("work kanban task") for a in c)]
+    assert len(work_wake) == 1
+    argv = work_wake[0]
+    i = argv.index("send")
+    assert argv[i + 1 : i + 5] == [
+        "--task-id", tid, "-t", "test-worker:telegram:-100123:42",
+    ]
+    assert any("marker present but stale/empty" in r.message for r in caplog.records)
+
+
+def test_unmapped_board_keeps_legacy_spawn_for_session_origin_task(wake_env, monkeypatch):
+    """No mapping entry -> not opted in -> a SESSION-POINTER origin (no chat
+    coordinates) keeps `_default_spawn` (Evan 2026-12-01: coordinates are
+    what enable the wake; without them the board route decides, and an
+    unmapped board has no wake route)."""
     from hermes_cli import kanban_db as kb
 
     conn, _, _ = wake_env
     tid = kb.create_task(conn, title="spawn-me", assignee="test-worker", board="other")
-    _record_origin(conn, tid)
+    import json as _json
+
+    conn.execute(
+        "INSERT INTO task_comments (task_id, author, body, created_at) "
+        "VALUES (?, 'system', ?, ?)",
+        (
+            tid,
+            kb._ORIGIN_MARKER
+            + _json.dumps({"platform": "session", "chat_id": "20261130_000000_abc123"}),
+            int(time.time()),
+        ),
+    )
+    conn.commit()
     calls = _capture_wakes(monkeypatch)
     spawned: list[str] = []
     monkeypatch.setattr(

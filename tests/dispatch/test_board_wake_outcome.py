@@ -356,8 +356,8 @@ class TestNoFalseEvents:
         # Two wakes fire for a chatless task: the status-change notification
         # (🔄 → running) and the work-wake. Both target the assignee agent.
         assert len(calls) == 2, f"expected two agent wakes, got {calls}"
-        work_wakes = [c for c in calls if c[-1] == f"work kanban task {tid}"]
-        status_wakes = [c for c in calls if c[-1] != f"work kanban task {tid}"]
+        work_wakes = [c for c in calls if any(a.startswith(f"work kanban task {tid}") for a in c)]
+        status_wakes = [c for c in calls if not any(a.startswith(f"work kanban task {tid}") for a in c)]
         assert len(work_wakes) == 1
         assert len(status_wakes) == 1
         argv = work_wakes[0]

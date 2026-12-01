@@ -2622,36 +2622,19 @@ def _store_cli_implicit_origin(
 ) -> None:
     """Store an implicit CLI origin from the session env.
 
-    Preference order:
-    1. HERMES_SESSION_ID (durable session handle — survives as the origin)
-    2. HERMES_SESSION_PLATFORM + HERMES_SESSION_CHAT_ID (direct chat routing —
-       what tool shells actually carry; the pre-432363c37c mechanism that
-       worked and was silently lost when the session-id requirement made
-       origin storage impossible in those shells)
+    Preference order (Evan 2026-12-01, t_be42546e):
+    1. HERMES_SESSION_PLATFORM + HERMES_SESSION_CHAT_ID (CHAT COORDINATES —
+       the wake must anchor the worker in the chat/topic where the task was
+       created; this is the same source the plan path uses, and the pre-
+       432363c37c mechanism that worked and was silently lost when the
+       session-id requirement made origin storage impossible in those shells).
+    2. HERMES_SESSION_ID (durable session handle — fallback only when no chat
+       coordinates are available, e.g. headless CLI/cron).
     Neither present → nothing to store; exit quietly.
 
     ``overwrite`` is reserved for assignment/reassignment paths. Create-time
     callers keep the idempotent first-writer-wins default.
     """
-    session_id = os.environ.get("HERMES_SESSION_ID", "").strip()
-    if session_id:
-        try:
-            kb.store_origin_routing(
-                conn,
-                task_id,
-                platform="session",
-                chat_id=session_id,
-                profile=(os.environ.get("USERNAME") or "").strip(),
-                overwrite=overwrite,
-            )
-        except ValueError as exc:
-            print(f"kanban: refusing invalid implicit session origin: {exc}", file=sys.stderr)
-        return
-    # Fallback: direct platform/chat routing (tool shells carry these; the
-    # session id does not survive the gateway→CLI subprocess env bridge).
-    # allow_non_session=True: this is the env-bridge implicit path — the env
-    # vars were set BY the gateway for this very conversation, so a
-    # platform/chat origin here is as trustworthy as a session origin.
     platform = os.environ.get("HERMES_SESSION_PLATFORM", "").strip()
     chat_id = os.environ.get("HERMES_SESSION_CHAT_ID", "").strip()
     if platform and chat_id:
@@ -2669,6 +2652,21 @@ def _store_cli_implicit_origin(
             )
         except Exception as exc:
             print(f"kanban: failed to store origin routing from env: {exc}", file=sys.stderr)
+        return
+    session_id = os.environ.get("HERMES_SESSION_ID", "").strip()
+    if session_id:
+        try:
+            kb.store_origin_routing(
+                conn,
+                task_id,
+                platform="session",
+                chat_id=session_id,
+                profile=(os.environ.get("USERNAME") or "").strip(),
+                overwrite=overwrite,
+            )
+        except ValueError as exc:
+            print(f"kanban: refusing invalid implicit session origin: {exc}", file=sys.stderr)
+        return
 
 
 def _cmd_create(args: argparse.Namespace) -> int:
