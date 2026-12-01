@@ -228,5 +228,32 @@ class AliasRegistry:
 
 
 def load_registry() -> AliasRegistry:
-    """Lazily loaded process-wide default registry."""
-    return AliasRegistry.from_config()
+    """Lazily loaded process-wide default registry.
+
+    Gateway config only changes across restarts, so the default registry is
+    built once per process and reused. Tests build explicit instances via
+    ``AliasRegistry`` / ``AliasRegistry.from_config`` and never hit this.
+    """
+    global _DEFAULT_REGISTRY
+    if _DEFAULT_REGISTRY is None:
+        _DEFAULT_REGISTRY = AliasRegistry.from_config()
+    return _DEFAULT_REGISTRY
+
+
+_DEFAULT_REGISTRY: Optional[AliasRegistry] = None
+
+
+def to_platform_wire(text: str) -> str:
+    """Translate profile names → wire handles for the transport boundary.
+
+    Intended for send funnels only — session records and mirrors keep
+    canonical text. Never raises: a translation failure logs and returns the
+    text unchanged, so wire output never breaks because of a registry hiccup.
+    """
+    if not text:
+        return text
+    try:
+        return load_registry().to_platform(text)
+    except Exception:
+        logger.warning("outbound mention translation failed; sending canonical text", exc_info=True)
+        return text

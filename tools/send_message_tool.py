@@ -1467,6 +1467,13 @@ async def _send_telegram(token, chat_id, message, media_files=None, thread_id=No
     already contains HTML tags, it is sent with ``parse_mode='HTML'``
     instead, bypassing MarkdownV2 conversion.
     """
+    # Phase 2 outbound (t_4aacbaac step 3): profile names → wire handles at
+    # the transport boundary only. The caller's session record stays
+    # canonical; only the wire text is translated.
+    from gateway.mention_aliases import to_platform_wire
+
+    message = to_platform_wire(message)
+
     try:
         from telegram import Bot
         from telegram.constants import ParseMode

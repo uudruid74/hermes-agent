@@ -4467,7 +4467,15 @@ class TelegramAdapter(BasePlatformAdapter):
         # Skip whitespace-only text to prevent Telegram 400 empty-text errors.
         if not content or not content.strip():
             return SendResult(success=True, message_id=None)
-        
+
+        # Phase 2 outbound (t_4aacbaac step 3): profile names → wire handles
+        # at the transport boundary only. Session transcripts and mirrors
+        # record the pre-translation canonical text — this happens at the
+        # wire, never in the record.
+        from gateway.mention_aliases import to_platform_wire
+
+        content = to_platform_wire(content)
+
         try:
             # Bot API 10.1 rich fast-path: send the raw agent markdown via
             # sendRichMessage so tables/task lists/etc. render natively. Falls

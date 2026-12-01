@@ -2400,6 +2400,14 @@ class TelegramAdapter(BasePlatformAdapter):
         if not content or not content.strip():
             return SendResult(success=True, message_id=None)
 
+        # Phase 2 outbound (t_4aacbaac step 3): profile names → wire handles
+        # at the transport boundary only. Session transcripts and mirrors
+        # record the pre-translation canonical text — this happens at the
+        # wire, never in the record.
+        from gateway.mention_aliases import to_platform_wire
+
+        content = to_platform_wire(content)
+
         # Inject ambient (*) emotion emoji as prefix when active.
         _ambient = self._ambient_emoji(chat_id) if hasattr(self, "_ambient_emoji") else None
         if _ambient:
