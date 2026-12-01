@@ -7804,6 +7804,44 @@ class TelegramAdapter(BasePlatformAdapter):
 
     # ── Group mention gating ──────────────────────────────────────────────
 
+    # Fleet broadcast commands (Evan, 2026-12-01): a whitelisted owner command
+    # that EVERY bot in a shared chat must process — independent of mention
+    # gating — so one message fans out to all agents in the topic at once.
+    # Example: /compress-all compresses every agent's own session in-place.
+    # Security posture (Evan: "not worried about security since compression
+    # is harmless", 2026-12-01): still scoped to (a) the sender passing the
+    # TELEGRAM_ALLOWED_USERS authorization check, (b) group/supergroup chats
+    # only, and (c) this explicit command allowlist — never arbitrary text.
+    FLEET_BROADCAST_COMMANDS = frozenset({"compress-all"})
+
+    def _is_fleet_broadcast_command(self, message) -> bool:
+        """True when this group message is a fleet broadcast command.
+
+        Recognises ``/compress-all``, ``/compress-all@<any-bot>`` and its
+        aliases (``/compact-all``, ``/compressall``). Runs BEFORE mention
+        gating in :meth:`_should_process_message` so every gateway that
+        receives the update processes it, not just the mentioned bot.
+        Authorization is NOT checked here — the command handler runs the
+        normal user-authorization gate (`_is_user_authorized_from_message`)
+        after the mention gate lets it through.
+        """
+        text = (getattr(message, "text", None) or "").strip()
+        if not text.startswith("/"):
+            return False
+        first = text.split(maxsplit=1)[0][1:].lower()
+        if "@" in first:
+            first = first.split("@", 1)[0]
+        if first not in self.FLEET_BROADCAST_COMMANDS:
+            # alias resolution
+            try:
+                from hermes_cli.commands import resolve_command
+                cmd_def = resolve_command(first)
+            except Exception:
+                return False
+            if cmd_def is None or cmd_def.name not in self.FLEET_BROADCAST_COMMANDS:
+                return False
+        return True
+
     def _telegram_require_mention(self) -> bool:
         """Return whether group chats should require an explicit bot trigger."""
         configured = self.config.extra.get("require_mention")
@@ -8823,6 +8861,14 @@ class TelegramAdapter(BasePlatformAdapter):
         allowed = self._telegram_allowed_chats()
         if allowed and chat_id_str not in allowed:
             return guest_mention
+
+        # Fleet broadcast commands (e.g. /compress-all) bypass MENTION gating
+        # only — a shared-chat message every agent must process (Evan
+        # 2026-12-01). Deliberately placed AFTER the allowed_chats hard gate
+        # above so the whitelist is never bypassed; user authorization still
+        # runs in the command handler.
+        if is_command and self._is_fleet_broadcast_command(message):
+            return True
 
         # Sticky-agent pointer: a group message naming exactly one bot handle
         # becomes that topic's "last mentioned agent" (see

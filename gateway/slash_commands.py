@@ -3961,6 +3961,30 @@ class GatewaySlashCommandsMixin:
         with _profile_runtime_scope(profile_home):
             return await self._handle_compress_command_inner(event)
 
+    async def _handle_compress_all_command(self, event: MessageEvent) -> str:
+        """Fleet broadcast /compress-all (Evan 2026-12-01).
+
+        The Telegram mention gate exempts this command so EVERY bot in the
+        shared chat processes it — each gateway runs this same handler against
+        its own profile's session for the requesting topic. The result is a
+        one-message fan-out: all agents in the topic compress their own
+        sessions in place, in parallel, with no cross-profile access.
+
+        This handler only ever touches THIS gateway's session — the "all" is
+        achieved by every gateway independently receiving the broadcast, not
+        by one process reaching into other profiles' stores.
+        """
+        result = await self._handle_compress_command(event)
+        # Prefix so the user can tell fleet replies apart when several
+        # agents confirm in the same topic.
+        try:
+            profile = (os.environ.get("HERMES_AGENT_NAME")
+                       or os.environ.get("HERMES_PROFILE")
+                       or "agent")
+        except Exception:
+            profile = "agent"
+        return f"[{profile}] {result}"
+
     async def _handle_compress_command_inner(self, event: MessageEvent) -> str:
         """Handle /compress command -- manually compress conversation context.
 

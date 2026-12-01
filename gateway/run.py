@@ -15357,6 +15357,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanStartupSyncMixin, Ga
         if canonical == "compress":
             return await self._handle_compress_command(event)
 
+        if canonical == "compress-all":
+            return await self._handle_compress_all_command(event)
+
         if canonical == "usage":
             return await self._handle_usage_command(event)
 
