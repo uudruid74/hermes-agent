@@ -1054,6 +1054,39 @@ def _cmd_artifact(
         return f"ERROR: artifact: {e}"
 
 
+def _cmd_link(
+    agent,
+    parent: Optional[str] = None,
+    child: Optional[str] = None,
+    board: Optional[str] = None,
+) -> str:
+    """Plan link — add a parent→child dependency edge between two plan tasks.
+
+    Reuses the exact kanban edge storage and validation (``link_tasks``):
+    self-links, cycles, and unknown tasks are rejected with the same
+    ValueError messages the kanban_link tool surfaces. A linked child stays
+    in ``todo`` until every parent is done; ``complete_task`` /
+    ``recompute_ready`` then promotes it.
+    """
+    from hermes_cli import kanban_db as kb
+
+    p = (parent or "").strip()
+    c = (child or "").strip()
+    if not p or not c:
+        return "ERROR: 'link' requires parent and child"
+    try:
+        conn = _get_kanban_db(board=board)
+        try:
+            kb.link_tasks(conn, parent_id=p, child_id=c)
+        finally:
+            conn.close()
+    except ValueError as e:
+        return f"ERROR: link: {e}"
+    except Exception as e:
+        return f"ERROR: link: {e}"
+    return f"Linked {p} -> {c}. Child stays in todo until all parents are done."
+
+
 def _cmd_remind(agent, task_id: Optional[str] = None) -> str:
     """Show full plan with current step."""
     if not task_id:
@@ -1637,6 +1670,8 @@ def plan(
     url: Optional[str] = None,
     filename: Optional[str] = None,
     content_type: Optional[str] = None,
+    parent: Optional[str] = None,
+    child: Optional[str] = None,
 ) -> str:
     """Mandatory Action Protocol — multistep plan management.
 
@@ -1654,6 +1689,8 @@ def plan(
       artifact      — attach a file / fetch from URL / list attachments
                        (op=attach|attach_url|list; collapses kanban_attach,
                        kanban_attach_url, kanban_attachments)
+      link          — add a parent→child dependency edge (kanban storage;
+                       self-links and cycles rejected)
       remind        — show current plan with step marker
       fail          — mark task as failed
       test-complete — archive a test/investigation outcome without penalty
@@ -1765,6 +1802,11 @@ def plan(
             board=board,
         )
 
+    elif command == "link":
+        return _kick_after(
+            _cmd_link(agent, parent=parent, child=child, board=board)
+        )
+
     elif command == "remind":
         return _cmd_remind(agent, task_id)
 
@@ -1788,7 +1830,7 @@ def plan(
         return _kick_after(_cmd_archive_adapter(agent, task_id))
 
     else:
-        return f"ERROR: Unknown plan command '{command}'. Valid: new, import, export, advance, review, repeat, handoff, continue, dispatch, list, artifact, remind, fail, test-complete, approve, block, archive, cron"
+        return f"ERROR: Unknown plan command '{command}'. Valid: new, import, export, advance, review, repeat, handoff, continue, dispatch, list, artifact, link, remind, fail, test-complete, approve, block, archive, cron"
 
 
 # --- Schema ---
@@ -1806,6 +1848,7 @@ PLAN_SCHEMA = {
         "handoff (record in-progress work), continue (resume a task in this session), "
         "dispatch (create kanban task), list (compact plan/task listing), "
         "artifact (attach file / fetch URL / list attachments), "
+        "link (add a parent→child dependency edge), "
         "remind (show current plan), "
         "fail (mark task failed), test-complete (neutral test outcome), approve (unblock plan task), block (emergency block), "
         "archive (block + archive), cron (schedule a recurring plan). "
@@ -1818,8 +1861,8 @@ PLAN_SCHEMA = {
         "properties": {
             "command": {
                 "type": "string",
-                "description": "Command: new, import, export, advance, review, repeat, handoff, continue, dispatch, list, artifact, remind, fail, test-complete, approve, block, archive, or cron",
-                "enum": ["new", "import", "export", "advance", "review", "repeat", "handoff", "continue", "dispatch", "list", "artifact", "remind", "fail", "test-complete", "approve", "block", "archive", "cron"],
+                "description": "Command: new, import, export, advance, review, repeat, handoff, continue, dispatch, list, artifact, link, remind, fail, test-complete, approve, block, archive, or cron",
+                "enum": ["new", "import", "export", "advance", "review", "repeat", "handoff", "continue", "dispatch", "list", "artifact", "link", "remind", "fail", "test-complete", "approve", "block", "archive", "cron"],
             },
             "title": {
                 "type": "string",
@@ -1912,6 +1955,14 @@ PLAN_SCHEMA = {
                 "type": "string",
                 "description": "Optional MIME type override for attach/attach_url.",
             },
+            "parent": {
+                "type": "string",
+                "description": "Parent task id for 'link'.",
+            },
+            "child": {
+                "type": "string",
+                "description": "Child task id for 'link'.",
+            },
             "board": {
                 "type": "string",
                 "description": "Kanban board name (optional, defaults to current board). Use for 'new' to route task to a specific board.",
@@ -1985,6 +2036,8 @@ registry.register(
         url=args.get("url"),
         filename=args.get("filename"),
         content_type=args.get("content_type"),
+        parent=args.get("parent"),
+        child=args.get("child"),
     ),
     emoji="📋",
 )
