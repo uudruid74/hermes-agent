@@ -462,9 +462,11 @@ def _wake_listen_mentions(prompt: str, self_profile: str) -> list[str]:
 
     The channel post is a BOT message — invisible to other bots (Telegram
     anti-loop) — so the wake is the mentioned agent's actual delivery. The
-    payload is the prompt text with an explicit "a response IS required, and
-    it should be delivered by mentioning the agent in your reply" directive,
-    which is the difference from a plain mention wake (no reply required).
+    payload is the prompt text ONLY: no injected directive. Telling the agent
+    to "reply by @-mentioning" made every woken agent answer with a mention,
+    which re-fired the scanner and produced the mention-reply loop Evan killed
+    on 2026-12-02 ("mentions do not tell the agent to reply with another
+    mention and those nudges are all wrong").
     Never raises; failures are logged and returned as an empty list.
     """
     if not prompt:
@@ -489,13 +491,11 @@ def _wake_listen_mentions(prompt: str, self_profile: str) -> list[str]:
                 source.chat_id,
             )
             return []
-        directive = (
-            "A response IS required: reply in the topic by @-mentioning the "
-            "agent who sent this prompt. The listening agent will receive your "
-            "reply and decide whether anything further is needed."
-        )
+        # NO injected directive: the prompt text alone is the delivery. A
+        # "reply by @-mentioning" line made every woken agent answer with a
+        # mention and re-fired the scanner (mention-reply loop, 2026-12-02).
         return fire_agent_output_mention_wakes(
-            f"{prompt}\n\n{directive}",
+            prompt,
             source,
             self_profile=(self_profile or "").strip().lower(),
         )

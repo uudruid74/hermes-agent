@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 
 from unittest.mock import patch
 
@@ -183,7 +184,12 @@ class TestListenTrackingRow:
 
 class TestListenBump:
     """Evan 2026-12-02: an agent that has not replied by the bump point gets
-    one nudge to send a summary to the AIC via @-mention."""
+    one nudge. The bump point is REAL ELAPSED time since the listen began
+    (``created_at`` + max(fraction of the window, a hard floor)) — NOT derived
+    from the stored deadline, which produced an instant bump when the deadline
+    was 0/stale ("That listen nudge should also be after a few minutes, not 2
+    seconds"). The nudge copy must NOT tell the agent to reply by @-mention
+    (that produced the mention-reply loop)."""
 
     def test_bump_fires_for_silent_agent_only(self, tmp_path, monkeypatch):
         from gateway import listen as listen_mod
@@ -191,7 +197,9 @@ class TestListenBump:
         db_path = tmp_path / "kanban.db"
         monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
         store = listen_mod.ListenStore(db_path=str(db_path))
-        now = 1_000_000
+        # created_at is real wall-clock time (start() stamps time.time()), so
+        # the sweep clock must be built from the same epoch.
+        now = int(time.time())
         lid = store.start(
             board_slug="default",
             topic_key="telegram:-1:6",
@@ -206,7 +214,8 @@ class TestListenBump:
             "gateway.listen.subprocess.run",
             lambda cmd, **kw: sent.append(cmd) or _Run(0, '{"ok": true}', ""),
         )
-        bumped = listen_mod.maybe_bump_unanswered(now=now + 600)  # past bump point
+        # Past the bump point: max(1000*0.25, 180s) = 250s after creation.
+        bumped = listen_mod.maybe_bump_unanswered(now=now + 600)
         assert bumped == ["neo"]
         # the nudge targets the silent agent in the topic
         assert any("neo:telegram:-1:6" in cmd for cmd in sent)
@@ -214,13 +223,48 @@ class TestListenBump:
         assert listen_mod.maybe_bump_unanswered(now=now + 700) == []
         store.finalize(lid, expired=True)
 
+    def test_bump_never_fires_within_the_floor_window(self, tmp_path, monkeypatch):
+        """The hard floor: no bump sooner than LISTEN_BUMP_MIN_SECONDS, even
+        when the fraction math would allow it earlier."""
+        from gateway import listen as listen_mod
+
+        db_path = tmp_path / "kanban.db"
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+        store = listen_mod.ListenStore(db_path=str(db_path))
+        now = int(time.time())
+        # Small window so the FRACTION (25% of 400s = 100s) is below the
+        # 180s hard floor — the floor is what governs the bump point.
+        store.start(
+            board_slug="default",
+            topic_key="telegram:-1:6",
+            aic="wintermute",
+            expected=["neo"],
+            deadline=now + 400,
+            deadline_seconds=400,
+        )
+        monkeypatch.setattr(
+            "gateway.listen.subprocess.run",
+            lambda cmd, **kw: (_ for _ in ()).throw(AssertionError("must not run")),
+        )
+        # 2 seconds after creation — the exact case that used to nudge instantly
+        assert listen_mod.maybe_bump_unanswered(now=now + 2) == []
+        # still inside the 180s floor
+        assert listen_mod.maybe_bump_unanswered(now=now + 179) == []
+        # exactly at the floor it fires
+        sent = []
+        monkeypatch.setattr(
+            "gateway.listen.subprocess.run",
+            lambda cmd, **kw: sent.append(cmd) or _Run(0, '{"ok": true}', ""),
+        )
+        assert listen_mod.maybe_bump_unanswered(now=now + 180) == ["neo"]
+
     def test_no_bump_before_the_bump_point(self, tmp_path, monkeypatch):
         from gateway import listen as listen_mod
 
         db_path = tmp_path / "kanban.db"
         monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
         store = listen_mod.ListenStore(db_path=str(db_path))
-        now = 1_000_000
+        now = int(time.time())
         store.start(
             board_slug="default",
             topic_key="telegram:-1:6",
@@ -234,6 +278,62 @@ class TestListenBump:
             lambda cmd, **kw: (_ for _ in ()).throw(AssertionError("must not run")),
         )
         assert listen_mod.maybe_bump_unanswered(now=now + 100) == []
+
+
+class TestStaleListenPurge:
+    """Evan 2026-12-02: "stale listeners should never survive a restart"."""
+
+    def _store(self, tmp_path, monkeypatch):
+        from gateway import listen as listen_mod
+
+        db_path = tmp_path / "kanban.db"
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+        return listen_mod, listen_mod.ListenStore(db_path=str(db_path))
+
+    def test_expired_listen_is_purged(self, tmp_path, monkeypatch):
+        listen_mod, store = self._store(tmp_path, monkeypatch)
+        now = int(time.time())
+        store.start(
+            board_slug="default", topic_key="telegram:-1:6", aic="wintermute",
+            expected=["gopher"], deadline=now - 1, deadline_seconds=1000,
+        )
+        assert listen_mod.purge_stale_listens() == 1
+
+    def test_live_listen_survives(self, tmp_path, monkeypatch):
+        listen_mod, store = self._store(tmp_path, monkeypatch)
+        now = int(time.time())
+        store.start(
+            board_slug="default", topic_key="telegram:-1:6", aic="wintermute",
+            expected=["gopher"], deadline=now + 5000, deadline_seconds=1000,
+        )
+        assert listen_mod.purge_stale_listens() == 0
+
+    def test_orphaned_aic_is_purged_even_before_deadline(self, tmp_path, monkeypatch):
+        """A listen whose owner profile is not hosted here can never emit its
+        completion — a zombie even inside the deadline window."""
+        listen_mod, store = self._store(tmp_path, monkeypatch)
+        now = int(time.time())
+        store.start(
+            board_slug="default", topic_key="telegram:-1:6", aic="gone-agent",
+            expected=["gopher"], deadline=now + 5000, deadline_seconds=1000,
+        )
+        assert listen_mod.purge_stale_listens(active_profiles=["wintermute"]) == 1
+        # and the same row survives when its AIC IS hosted
+        store.start(
+            board_slug="default", topic_key="telegram:-1:7", aic="wintermute",
+            expected=["gopher"], deadline=now + 5000, deadline_seconds=1000,
+        )
+        assert listen_mod.purge_stale_listens(active_profiles=["wintermute"]) == 0
+
+    def test_purge_is_idempotent(self, tmp_path, monkeypatch):
+        listen_mod, store = self._store(tmp_path, monkeypatch)
+        now = int(time.time())
+        store.start(
+            board_slug="default", topic_key="telegram:-1:6", aic="wintermute",
+            expected=["gopher"], deadline=now - 1, deadline_seconds=1000,
+        )
+        assert listen_mod.purge_stale_listens() == 1
+        assert listen_mod.purge_stale_listens() == 0
 
 
 class _Run:

@@ -37,17 +37,26 @@ _SHARED_CHAT_TYPES = {"group", "supergroup", "channel"}
 LISTEN_DEADLINE_SECONDS = 900  # 15 minutes
 
 # Early bump: a mentioned agent that has NOT replied by this fraction of the
-# deadline gets one "send a summary of your work to the AIC via @-mention"
-# nudge. Fires once per listen per agent (Evan 2026-12-02: "if we detect no
-# response from an agent ... bump the agent via a prompt to send a summary of
-# completed work back to the agent in charge via mention").
-LISTEN_BUMP_FRACTION = 0.5
+# deadline gets one nudge. Fires once per listen per agent. The delay is
+# anchored on ``created_at`` (real elapsed time), NOT on ``deadline``: with a
+# zero/unknown deadline the old formula produced a bump point in the past and
+# nudged within seconds of the listen starting (Evan 2026-12-02: "That listen
+# nudge should also be after a few minutes, not 2 seconds").
+LISTEN_BUMP_FRACTION = 0.25
+# Hard floor: never bump sooner than this many seconds after the listen began,
+# whatever the deadline math says.
+LISTEN_BUMP_MIN_SECONDS = 180
 
+# Nudge copy: NO instruction to reply by @-mention. Telling an agent to answer
+# "by @-mentioning" made every nudged agent reply with a mention, which
+# re-fired the mention scanner and produced the mention-reply loop Evan killed
+# on 2026-12-02 ("mentions do not tell the agent to reply with another mention
+# and those nudges are all wrong"). The agent simply reports status in-topic.
 _BUMP_PROMPT = (
     "Listen nudge: you were mentioned in a listen prompt and have not replied "
-    "yet. If you have completed work or have a status, send a summary to the "
-    "agent in charge by @-mentioning them in the topic. If you are still "
-    "working, say so — the listener will otherwise move on without you."
+    "yet. If you have completed work or have a status, post a brief summary in "
+    "the topic. If you are still working, say so — the listener will otherwise "
+    "move on without you."
 )
 
 _LISTEN_COMPLETE_PROMPT = (
@@ -263,11 +272,15 @@ class ListenStore:
                     expected = json.loads(row["expected"])
                     replies = json.loads(row["replies"])
                     deadline_s = int(row["deadline_seconds"] or LISTEN_DEADLINE_SECONDS)
-                    # Derive the bump point from the DEADLINE (deadline - half the
-                    # window), not created_at: callers may pass a synthetic
-                    # deadline, and the invariant is "half the window before it
-                    # expires", which stays true regardless of the wall clock.
-                    bump_at = int(row["deadline"]) - int(deadline_s * LISTEN_BUMP_FRACTION)
+                    # Bump point = REAL ELAPSED time since the listen began,
+                    # floored. The old deadline-anchored math produced a bump
+                    # point in the past whenever the stored deadline was 0 or
+                    # stale — nudging agents within seconds of the prompt.
+                    created = int(row["created_at"] or 0)
+                    bump_at = created + max(
+                        int(deadline_s * LISTEN_BUMP_FRACTION),
+                        LISTEN_BUMP_MIN_SECONDS,
+                    )
                     if now < bump_at:
                         continue
                     try:
@@ -372,6 +385,50 @@ def _wake_aic_for_completion(row, *, expired: bool) -> None:
             run.returncode,
             (run.stderr or run.stdout or "")[-300:],
         )
+
+
+def purge_stale_listens(active_profiles=None) -> int:
+    """Close ACTIVE listens that cannot complete. Idempotent.
+
+    A listen is in-memory state: it suppresses the listener's tool calls and
+    the listening agent (the AIC) owns its lifecycle. When that process dies
+    (gateway restart, crash) nothing will ever sweep the row, so it would
+    keep nudging and waking agents forever (Evan 2026-12-02: "stale listeners
+    should never survive a restart"). Two cases are stale:
+
+    1. ``deadline`` has passed (or was never set).
+    2. The AIC is no longer hosted here — ``active_profiles`` is the set of
+       profiles this gateway serves. A listen whose owner is gone can never
+       emit its completion, so it is a zombie even before the deadline.
+
+    Call once at gateway startup; the deadline sweeper covers the live case.
+    Returns the number of listens expired.
+    """
+    now = int(time.time())
+    active_profiles = {str(p).strip().lower() for p in (active_profiles or []) if str(p).strip()}
+    conn = ListenStore()._connect()
+    expired = 0
+    try:
+        rows = conn.execute(
+            f"SELECT * FROM {LISTEN_TABLE} WHERE status='active'"
+        ).fetchall()
+        for row in rows:
+            deadline = int(row["deadline"] or 0)
+            aic = str(row["aic"] or "").strip().lower()
+            if deadline and now < deadline and (not active_profiles or aic in active_profiles):
+                continue
+            try:
+                ListenStore().finalize(row["listen_id"], expired=True)
+                expired += 1
+                logger.info(
+                    "purged stale listen %s (deadline=%s, created=%s, aic=%s)",
+                    row["listen_id"], deadline, row["created_at"], aic,
+                )
+            except Exception:
+                logger.warning("stale listen purge failed for %s", row["listen_id"], exc_info=True)
+    finally:
+        conn.close()
+    return expired
 
 
 def maybe_process_complete(event, profile: Optional[str] = None) -> Optional[str]:

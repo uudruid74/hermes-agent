@@ -11426,6 +11426,27 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanStartupSyncMixin, Ga
         except Exception:
             logger.debug("Failed to start gateway loop heartbeat", exc_info=True)
 
+        # Stale-listen purge (Evan 2026-12-02: "stale listeners should never
+        # survive a restart"). A listen suppresses the listener's tool calls;
+        # the process that owned it is gone, so nothing will ever sweep its
+        # deadline — it would keep nudging and waking agents forever. Purge
+        # expired ACTIVE rows at startup; the live case is the sweeper's job.
+        try:
+            from gateway.listen import purge_stale_listens
+
+            # Only profiles this gateway actually hosts can own a live listen;
+            # a listen whose AIC is hosted elsewhere is already orphaned.
+            _hosted = {
+                str(getattr(p, "value", p) or "").strip().lower()
+                for p in (getattr(self, "_profile_adapters", None) or {}).keys()
+            }
+            _hosted.discard("")
+            _purged = purge_stale_listens(active_profiles=_hosted or None)
+            if _purged:
+                logger.warning("purged %d stale listen(s) at startup", _purged)
+        except Exception:
+            logger.debug("stale listen purge failed at startup", exc_info=True)
+
         # Listen deadline sweeper (Zephyr review finding 2, 2026-12-01):
         # finalize_expired() had no scheduler — the deadline path was dead
         # code. Same best-effort shape as the heartbeat: a background task,
