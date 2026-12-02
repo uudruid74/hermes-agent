@@ -259,6 +259,14 @@ def _dispatch_wake(
     # the target. This var survives the chain (dispatch -> -t process ->
     # detached -u copy) and the mirror block uses it as the source label.
     env.setdefault("HERMES_SEND_MIRROR_SOURCE", sender)
+    # ── EXPERIMENT (Evan 2026-12-02): the wake is NEVER SENT. ─────────────
+    # Evan's hypothesis: Telegram delivers an agent's topic post to the other
+    # agent natively, so the inject below is redundant. This one line disables
+    # the delivery; the visible topic post from `hermes send` still happens
+    # because that is the platform, not this function. Revert = delete these
+    # two lines. Test: an agent @-mentions another in this topic and we watch
+    # whether the target replies with NO wake injected.
+    return False
     try:
         run = subprocess.run(
             ["hermes", "send", "-t", target, "--json", wrapped],
