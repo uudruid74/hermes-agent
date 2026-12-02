@@ -120,11 +120,12 @@ def test_bridge_default_cap_is_sane():
 # ---------------------------------------------------------------------------
 
 def test_visible_copy_keeps_full_payload_verbatim():
-    """Evan 2026-11-11: the -u copy IS the full payload (cap removed).
-
-    The visible copy must never hide what travels through the system — a
-    long wake arrives in full (chunked by the platform), never truncated to
-    a short notice (t_94b593b6's cap was removed by design).
+    """Evan 2026-11-11 + 2026-12-01: the -u copy shows the FULL payload up to
+    the cap; past the cap it truncates with the ``(wake payload: N chars; …)``
+    marker (never the old first-line collapse — that hid a pente board behind
+    a bare `````, ad96f4eecf; never uncapped — that chunked a 106K cron brief
+    into 29 messages, t_94b593b6). The wake itself always carries the full
+    payload into the target session; this copy is the visibility surface.
     """
     import hermes_cli.send_cmd as send_cmd
 
@@ -132,8 +133,13 @@ def test_visible_copy_keeps_full_payload_verbatim():
 
     long_payload = "[cron-wake] Journals\njob_id: jw\n" + ("This is a very long brief " * 4000)
     visible = send_cmd._wake_visible_copy_message("neo", long_payload)
-    assert visible == long_payload.strip()
-    assert "very long brief" in visible  # full payload, never truncated
+    stripped = long_payload.strip()
+    assert len(visible) <= send_cmd._WAKE_COPY_MAX
+    assert visible.startswith(stripped[:100])
+    marker = "(wake payload: "
+    assert marker in visible, "an over-cap copy must carry the truncation marker"
+    assert f"(wake payload: {len(stripped)} chars" in visible
+    assert "very long brief" in visible  # real content up to the cap, never the first line only
 
 
 def test_visible_copy_keeps_short_wakes_verbatim():

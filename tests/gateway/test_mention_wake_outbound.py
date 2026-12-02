@@ -56,7 +56,8 @@ def test_outbound_wakes_other_profile_carrying_content(monkeypatch):
     monkeypatch.setattr("gateway.mention_wake._dispatch_wake", fake_dispatch)
     with _patched_registry():
         woken = fire_agent_output_mention_wakes(
-            "ping @neodaxbot please ack", _source(), self_profile="wintermute", limiter=_limiter()
+            "ping @neodaxbot please ack", _source(user_name="Phantom Occupant"),
+            self_profile="wintermute", limiter=_limiter(),
         )
     assert woken == ["neo"]
     profile, target, text, carry, sender = calls[0]
@@ -64,7 +65,11 @@ def test_outbound_wakes_other_profile_carrying_content(monkeypatch):
     assert target == "neo:telegram:-1004406953125:6"
     assert carry is True, "outbound wakes must carry content — the target cannot see bot text"
     assert "@neodaxbot" in text
-    assert sender == "Wintermute", "the envelope needs the sender's name"
+    assert sender is None, (
+        "agent output is authored by the AGENT — the scanner must not sign with the "
+        "driving session's user_name (that stamped 'CLI User' over zephyr's reply). "
+        "Identity resolves at dispatch time from USERNAME, the one identity variable."
+    )
 
 
 def test_outbound_never_wakes_self(monkeypatch):

@@ -197,7 +197,7 @@ def fire_agent_output_mention_wakes(
         if not target:
             continue
         if _dispatch_wake(
-            profile, target, text, carry_content=True, sender_name=_sender_name(source)
+            profile, target, text, carry_content=True
         ):
             woken.append(profile)
     return woken

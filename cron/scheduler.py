@@ -3170,7 +3170,11 @@ def _in_process_wake(
         or os.environ.get("TELEGRAM_ALLOWED_USERS", "").split(",")[0].strip()
     )
     user_id = os.environ.get("HERMES_SESSION_USER_ID", "").strip() or telegram_id or "cli"
-    sender_name = os.environ.get("HERMES_SESSION_USER_NAME", "").strip() or "CLI User"
+    # USERNAME is the one identity variable (Evan 2026-12-02: no fallback
+    # chains, no fabricated "CLI User").
+    sender_name = os.environ.get("HERMES_SESSION_USER_NAME", "").strip() or (
+        os.environ.get("USERNAME") or ""
+    ).strip()
 
     source = SessionSource(
         platform=platform,

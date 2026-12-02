@@ -1492,9 +1492,11 @@ def _send_kanban_wake(
     user_context = {
         "user_id": user_id,
         "platform_user_id": telegram_id or user_id,
+        # USERNAME is the one identity variable (Evan 2026-12-02: no fallback
+        # chains, no fabricated "CLI User").
         "sender_name": (
             notify_env.get("HERMES_SESSION_USER_NAME", "").strip()
-            or "CLI User"
+            or (notify_env.get("USERNAME") or "").strip()
         ),
         "chat_type": chat_type,
     }

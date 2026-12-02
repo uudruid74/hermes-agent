@@ -530,7 +530,12 @@ def _handle_send(args, mirror_role=""):
 
         user_id = get_session_env("HERMES_SESSION_USER_ID", "") or "cli"
         platform_user_id = get_session_env("HERMES_SESSION_TELEGRAM_ID", "") or user_id
-        sender_name = get_session_env("HERMES_SESSION_USER_NAME", "") or "CLI User"
+        # USERNAME is the one identity variable (Evan 2026-12-02: no thousand
+        # variables / million fallbacks for identity). Never fabricate a
+        # "CLI User" — the wake's own envelope names the real sender.
+        sender_name = get_session_env("HERMES_SESSION_USER_NAME", "") or (
+            os.environ.get("USERNAME") or ""
+        ).strip()
 
         user_context = {
             "user_id": user_id,
