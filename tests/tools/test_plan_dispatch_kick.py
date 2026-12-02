@@ -44,6 +44,7 @@ def test_dispatch_fires_kick_dispatch(monkeypatch):
         goal="The create event must kick dispatch.",
         project="hermes-agent",
         assignee="gopher",
+        steps=["Kick step — dispatch requires a plan (t_8d23f0ee step 10)."],
     )
 
     assert "ERROR" not in str(result)

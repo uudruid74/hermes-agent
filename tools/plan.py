@@ -651,6 +651,15 @@ def _cmd_dispatch(agent, title: str, goal: str, project: str, assignee: str,
     if not project:
         return "ERROR: 'project' (board) is required for dispatch"
 
+    # Every task carries a plan (spec §(a), 2026-11-14): dispatch without
+    # steps is rejected at create — never backfilled at read time.
+    if not steps:
+        return (
+            "ERROR: 'dispatch' requires a steps[] list — every task carries a "
+            "plan, so dispatch without one is rejected at create, not "
+            "backfilled at read time"
+        )
+
     from hermes_cli.plan_limits import (
         cap_goal, cap_steps, goal_text_error, step_count_error, steps_text_error,
     )
@@ -1948,7 +1957,7 @@ PLAN_SCHEMA = {
             "steps": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Ordered step list. Optional for 'new': omit it and the auxiliary planner generates steps plus per-step expansions from title+goal, with the same hard limits as hand-authored steps (128-byte titles, 2K expansions, 12 steps max). Pass steps to keep the hand-authored path — no 'Step 1:', '1.' prefixes; the tool numbers and tracks steps itself. For 'dispatch' you may omit it and the task is created claimable without pre-approved steps. For 'repeat': the corrective child plan's steps — `repeat` without steps only tells you what to fix, it does not re-open the step.",
+                "description": "Ordered step list. Required for 'dispatch' (every task carries a plan — rejected at create, never backfilled). Optional for 'new': omit it and the auxiliary planner generates steps plus per-step expansions from title+goal, with the same hard limits as hand-authored steps (128-byte titles, 2K expansions, 12 steps max). Pass steps to keep the hand-authored path — no 'Step 1:', '1.' prefixes; the tool numbers and tracks steps itself. For 'repeat': the corrective child plan's steps — `repeat` without steps only tells you what to fix, it does not re-open the step.",
             },
             "temp": {
                 "type": "string",
