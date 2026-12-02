@@ -126,7 +126,9 @@ def test_dispatch_refuses_a_goal_over_the_cap(board):
     The goal cap is 2K since the per-field split (t_d3583771).
     """
     conn, plan = board
-    result = plan._cmd_dispatch(None, "cap test", LONG_GOAL, "default", "neo")
+    result = plan._cmd_dispatch(
+        None, "cap test", LONG_GOAL, "default", "neo", steps=["s"]
+    )
     assert "ERROR" in result
     assert "goal" in result and "2048" in result
     assert "FILE" in result, "the error must point at the supported long-form path"
@@ -184,7 +186,8 @@ def test_dispatch_origin_routing_uses_username_only(board, monkeypatch):
             canonical_session_id="20260921_010203_abcdef",
             agent_name="neo",
         ),
-        "username origin", "route correctly", "default", "neo"
+        "username origin", "route correctly", "default", "neo",
+        steps=["one step"],
     )
 
     assert "ERROR" not in result, result

@@ -115,6 +115,7 @@ def test_plan_dispatch_created_task_wakes_worker_turn(
         goal="The wake must land a turn.",
         project="hermes-agent",
         assignee=WORKER,
+        steps=["wake step — dispatch requires a plan."],
     )
     assert "ERROR" not in str(result), result
     assert kick_calls, "plan dispatch must kick dispatch"
