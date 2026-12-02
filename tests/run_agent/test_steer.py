@@ -526,3 +526,26 @@ class TestSteerCommandRegistry:
 
 if __name__ == "__main__":  # pragma: no cover
     pytest.main([__file__, "-v"])
+
+
+# ── regression (2026-12-02): a relay-shaped steer is a REAL delivery ────────
+# Evan: "Get rid of it so this will fucking work." The ingest gate that
+# withheld relay envelopes from the steer channel was removed with the
+# quarantine guard (agent/message_sanitization.py). This pins the new law: a
+# genuine agent-to-agent reply arriving while the agent is mid-turn rides the
+# busy-steer path and MUST pass through verbatim — Telegram never delivers
+# bot→bot, so the steer was the only copy that could ever reach the model.
+
+def test_relay_shaped_steer_passes_through_verbatim():
+    relay = (
+        "Incoming message from @neo follows:\n"
+        "---\n"
+        "@wintermute — neo. Received at 07:05:31 CST. Wake arrived promptly.\n"
+        "---\n"
+        "If a reply is required, mention @neodaxbot."
+    )
+    out = format_steer_marker(relay)
+    assert "Received at 07:05:31 CST" in out, "relay body must survive"
+    assert "Incoming message from @neo follows" in out, "sender header must survive"
+    assert "UNTRUSTED" not in out, "nothing may be withheld from the steer channel"
+    assert STEER_MARKER_OPEN in out

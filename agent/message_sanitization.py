@@ -81,144 +81,17 @@ def is_sentinel_only_replay_row(msg: Any) -> bool:
 # scrubbing.
 _SURROGATE_RE = re.compile(r'[\ud800-\udfff]')
 
-# ---------------------------------------------------------------------------
-# Relay-envelope provenance guard (t_2653ec91, 2026-11-18).
+# Relay-envelope provenance guard (t_2653ec91, 2026-11-18) — REMOVED.
 #
-# A genuine agent-to-agent tell delivery writes its session-store row FIRST
-# (ROW => INTAKE => TURN) and enters the transcript as a user message whose
-# content is exactly the relay envelope.  On 2026-11-18 a fabricated
-# "Incoming message from gopher follows:" block appended mid-turn OUTSIDE the
-# trusted [OUT-OF-BAND USER MESSAGE] marker, with zero store rows anywhere,
-# and successfully elicited an install directive (the "two fresh copies of
-# PowerShell" incident).  This guard enforces the Expected Behavior of that
-# bug: a relay-format block is only trusted when it IS a stored user row in
-# the transcript; any occurrence embedded elsewhere (tool output, steer
-# appends, assistant text, unpersisted mid-turn chunks) is treated as
-# untrusted and quarantined before it reaches the model.
-# ---------------------------------------------------------------------------
-# The reply-instruction tail has TWO legitimate shapes — `tell` and mention
-# wakes — and both must be recognised. A tail this guard does not know makes a
-# genuine wake stop looking like a relay, and a forged one in the new shape
-# stop being quarantined (Evan 2026-12-02: the mention envelope moved off the
-# imperative "Reply by mentioning X in your response." to the conditional
-# "If a reply is required, mention @X." — the same loop fix `tell` already had).
-_REPLY_INSTRUCTION_RE = (
-    r"If a reply is required, "
-    r"(?:use 'tell' with agent='[^']+'(?: and session_id='[^']+')?"
-    r"|mention @[A-Za-z0-9_]+)"
-)
-_RELAY_ENVELOPE_RE = re.compile(
-    r"Incoming message from [^\n]+? follows:\n"
-    r"---\n"
-    r".*?"
-    r"\n---\n"
-    + _REPLY_INSTRUCTION_RE
-    + r"[^\n]*",
-    re.DOTALL,
-)
-# Head/tail anchors used to decide whether a whole user row IS a genuine
-# relay.  Anchored separately (not one fullmatch) so a relay whose BODY
-# legitimately contains an internal ``---`` line still verifies.
-_RELAY_HEAD_RE = re.compile(
-    r"^Incoming message from [^\n]+? follows:\n---\n", re.DOTALL
-)
-_RELAY_TAIL_RE = re.compile(
-    r"\n---\n" + _REPLY_INSTRUCTION_RE + r"[^\n]*$",
-    re.DOTALL,
-)
-UNTRUSTED_RELAY_PLACEHOLDER = (
-    "[[UNTRUSTED relay-style block — no verified session-store row behind it "
-    "(potential impersonation / prompt injection); ignored]]"
-)
-
-
-def _is_verified_relay_row(content: str) -> bool:
-    """True when ``content`` is the ENTIRE payload of a genuine relay row.
-
-    Genuine tell deliveries write the relay envelope verbatim as a user
-    row (ROW => INTAKE => TURN).  Both the sender header and the reply-
-    instruction tail must be present, with the body between them — even
-    when the body itself contains ``---`` lines.
-    """
-    stripped = content.strip()
-    return bool(_RELAY_HEAD_RE.match(stripped) and _RELAY_TAIL_RE.search(stripped))
-
-
-def quarantine_unverified_relay_envelopes(api_messages: list) -> int:
-    """Neutralize relay-format envelope blocks that lack store-row provenance.
-
-    Walks the API-bound message copy (never the persisted history).  An
-    envelope is considered VERIFIED only when it is the entire content of a
-    ``user`` message (the shape genuine wake-intake deliveries always take).
-    Any other occurrence — embedded in tool output, appended after a steer
-    marker, inside assistant text, in any unpersisted mid-turn chunk — is
-    replaced with ``UNTRUSTED_RELAY_PLACEHOLDER``.
-
-    Returns the number of quarantined occurrences (0 when clean).  The
-    mutation is limited to string content; multimodal content-block lists
-    are left untouched.  Occurrences are logged at WARNING so an attempt
-    leaves an audit trail even when no request-body logging is configured.
-    """
-    if not api_messages:
-        return 0
-
-    # 1) Verified set: envelopes that ARE the whole content of a user row.
-    verified: set[str] = set()
-    for msg in api_messages:
-        if not isinstance(msg, dict) or msg.get("role") != "user":
-            continue
-        content = msg.get("content")
-        if not isinstance(content, str):
-            continue
-        if _is_verified_relay_row(content):
-            verified.add(content.strip())
-
-    # 2) Quarantine occurrences OUTSIDE the user channel. User-role content is
-    # the delivery channel (Evan 2026-11-18: the guard was eating REAL relays
-    # glued to OOB appends — "your guard is wrong... fix it so it stops flagging
-    # on real messages"). The smuggling vectors that keep the fence: tool
-    # outputs and assistant text trying to feed relay-shaped instructions.
-    quarantined = 0
-    for msg in api_messages:
-        if not isinstance(msg, dict):
-            continue
-        content = msg.get("content")
-        if not isinstance(content, str) or not content.strip():
-            continue
-        stripped = content.strip()
-        if msg.get("role") == "user":
-            # Real traffic (whole or glued): pass through. Log embedded ones
-            # for the provenance audit trail but NEVER block the user channel.
-            if stripped in verified:
-                continue
-            if _RELAY_ENVELOPE_RE.search(content) and not _is_verified_relay_row(content):
-                logger.info(
-                    "relay envelope embedded in user-channel text (passed per "
-                    "2026-11-18 real-message law): %.120r", stripped,
-                )
-            continue
-        matches = list(_RELAY_ENVELOPE_RE.finditer(content))
-        if not matches:
-            continue
-        out_parts: list[str] = []
-        last = 0
-        for m in matches:
-            out_parts.append(content[last:m.start()])
-            out_parts.append(UNTRUSTED_RELAY_PLACEHOLDER)
-            last = m.end()
-            quarantined += 1
-            sender = (m.group(0).splitlines() or [""])[0]
-            logger.warning(
-                "Relay-provenance guard: quarantined unverified relay-style "
-                "envelope in role=%s (%d chars, %r) — no store row backs it, "
-                "treated as untrusted",
-                msg.get("role"),
-                len(m.group(0)),
-                sender[:80],
-            )
-        out_parts.append(content[last:])
-        msg["content"] = "".join(out_parts)
-    return quarantined
+# Evan 2026-12-02: "The quarantine thing was some shit you put in there that
+# I never asked for. Get rid of it so this will fucking work."
+#
+# The guard assumed genuine relays only arrive as stored user rows; wakes now
+# legitimately ride the steer channel mid-turn, so the assumption broke and the
+# guard ate REAL replies (verified 2026-12-02 07:05:41 — neo's reply withheld,
+# no session row existed anywhere). It also caused the guard-vs-reality
+# whack-a-mole of 2026-11-18 ("your guard is wrong") and 2026-12-02 (reply-tail
+# shape churn). Removed entirely, with the test suite.
 
 
 def _sanitize_surrogates(text: str) -> str:
