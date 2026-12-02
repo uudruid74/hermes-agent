@@ -1,0 +1,41 @@
+#!/bin/sh
+# post-commit — keep the code-review-graph fresh after every commit.
+#
+# Installed by scripts/install-git-hooks.sh. Do not edit .git/hooks directly;
+# edit this file and re-run the installer.
+#
+# WHY post-commit, not pre-commit (verified 2026-12-02, code-review-graph
+# maintenance skill): a pre-commit hook runs BEFORE the commit object exists,
+# so it can never verify against the new HEAD — the graph stays one commit
+# behind until the next commit's hook runs. A post-commit hook runs after the
+# commit lands, so `update`/`status` can prove the graph is at the new HEAD.
+#
+# Also hardens against the stock hook's silent `update` no-op ("0 files
+# updated" even when source changed — the exact staleness Wintermute hit).
+# This variant verifies `Built at commit` == HEAD and falls back to a full
+# `build` when the incremental update did not land at HEAD.
+#
+# A hook must NEVER abort a commit. This script always exits 0.
+
+set +e
+
+repo="$(git rev-parse --show-toplevel 2>/dev/null)"
+[ -n "$repo" ] || repo="."
+
+if command -v code-review-graph >/dev/null 2>&1; then
+    # 1. Incremental update (fast path).
+    code-review-graph update --repo "$repo" >/dev/null 2>&1
+    # 2. Verify the graph actually landed at HEAD. The graph reports the
+    #    commit as a FIXED 12-char abbreviation; force the same length on the
+    #    git side (`--short` alone varies and would mismatch).
+    built="$(code-review-graph status --repo "$repo" 2>/dev/null | sed -n 's/.*Built at commit: //p')"
+    head="$(git -C "$repo" rev-parse --short=12 HEAD 2>/dev/null)"
+    if [ "$built" != "$head" ]; then
+        # update no-oped or came up short — full rebuild to land at HEAD.
+        code-review-graph build --repo "$repo" >/dev/null 2>&1
+    fi
+    # 3. Print a risk summary for the reviewer.
+    code-review-graph detect-changes --brief >/dev/null 2>&1
+fi
+
+exit 0
