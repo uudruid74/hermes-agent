@@ -860,6 +860,74 @@ def _cmd_cron(agent, cron: str, root: str, title: str, goal: str,
 
 
 # ---------------------------------------------------------------------------
+# command: list
+# ---------------------------------------------------------------------------
+
+def _cmd_list(agent, board: Optional[str] = None,
+              assignee: Optional[str] = None,
+              status: Optional[str] = None,
+              creator: Optional[str] = None,
+              limit: int = 20) -> str:
+    """Compact plan/task listing — the replacement for kanban_list.
+
+    Reuses the shared ``kb.list_tasks`` path (same unified tasks table, same
+    filters). Returns compact rows only: id, title, status, assignee, creator,
+    reviewer, current step. Bounded; reports truncation metadata. The full
+    record dump lives in ``remind`` — this command never grows into one.
+    """
+    if limit and limit > 100:
+        limit = 100
+    from hermes_cli.kanban_db import count_tasks, list_tasks
+
+    kdb = _get_kanban_db()
+    with kdb as conn:
+        tasks = list_tasks(
+            conn,
+            board=board,
+            assignee=assignee,
+            status=status,
+            creator=creator,
+            limit=limit,
+            order_by="updated",
+        )
+        total = count_tasks(
+            conn,
+            board=board,
+            assignee=assignee,
+            status=status,
+            creator=creator,
+        )
+
+    lines = []
+    for task in tasks:
+        step = ""
+        if task.task_steps:
+            steps = task.task_steps if isinstance(task.task_steps, list) else []
+            total_steps = len(steps)
+            stepno = task.task_stepno or 1
+            if total_steps and stepno <= total_steps:
+                step = f"Step {stepno}/{total_steps}"
+            elif total_steps:
+                step = f"Step {total_steps}/{total_steps} (done)"
+        title = (task.title or task.id).replace("\n", " ")
+        if len(title) > 60:
+            title = title[:57] + "..."
+        lines.append(
+            f"- {task.id} | {task.status} | assignee={task.assignee or '-'} "
+            f"| creator={task.creator or '-'} | reviewer={task.reviewer or '-'} "
+            f"| {step} | {title}"
+        )
+
+    if not lines:
+        return "No plans match the given filters."
+
+    header = f"{len(tasks)} shown of {total} matching"
+    if total > len(tasks):
+        header += f" (truncated at limit={limit})"
+    return "\n".join([header, *lines])
+
+
+# ---------------------------------------------------------------------------
 # command: remind
 # ---------------------------------------------------------------------------
 
@@ -1438,6 +1506,9 @@ def plan(
     step: Optional[int] = None,
     decision: Optional[str] = None,
     file: Optional[str] = None,
+    status: Optional[str] = None,
+    creator: Optional[str] = None,
+    limit: Optional[int] = None,
 ) -> str:
     """Mandatory Action Protocol — multistep plan management.
 
@@ -1451,6 +1522,7 @@ def plan(
       handoff       — replace the current step's in-progress summary
       continue      — resume a task in the caller's current session
       dispatch      — create + dispatch a kanban task
+      list          — compact plan/task listing (replaces kanban_list)
       remind        — show current plan with step marker
       fail          — mark task as failed
       test-complete — archive a test/investigation outcome without penalty
@@ -1538,6 +1610,18 @@ def plan(
             return "ERROR: 'dispatch' requires title, goal, project, and assignee"
         return _cmd_dispatch(agent, title, goal, project, assignee, steps, resume)
 
+    elif command == "list":
+        if limit is not None and (not isinstance(limit, int) or limit <= 0):
+            return "ERROR: 'limit' must be a positive integer"
+        return _cmd_list(
+            agent,
+            board=board,
+            assignee=assignee,
+            status=status,
+            creator=creator,
+            limit=limit or 20,
+        )
+
     elif command == "remind":
         return _cmd_remind(agent, task_id)
 
@@ -1561,7 +1645,7 @@ def plan(
         return _kick_after(_cmd_archive_adapter(agent, task_id))
 
     else:
-        return f"ERROR: Unknown plan command '{command}'. Valid: new, import, export, advance, review, repeat, handoff, continue, dispatch, remind, fail, test-complete, approve, block, archive, cron"
+        return f"ERROR: Unknown plan command '{command}'. Valid: new, import, export, advance, review, repeat, handoff, continue, dispatch, list, remind, fail, test-complete, approve, block, archive, cron"
 
 
 # --- Schema ---
@@ -1577,7 +1661,8 @@ PLAN_SCHEMA = {
         "review (approve, deny, yolo-enable, or answer a worker's tool-limit ask), "
         "repeat (re-open a step as a corrective child plan), "
         "handoff (record in-progress work), continue (resume a task in this session), "
-        "dispatch (create kanban task), remind (show current plan), "
+        "dispatch (create kanban task), list (compact plan/task listing), "
+        "remind (show current plan), "
         "fail (mark task failed), test-complete (neutral test outcome), approve (unblock plan task), block (emergency block), "
         "archive (block + archive), cron (schedule a recurring plan). "
         "Writes are blocked when no task is active. Use 'board' to route 'new' "
@@ -1589,8 +1674,8 @@ PLAN_SCHEMA = {
         "properties": {
             "command": {
                 "type": "string",
-                "description": "Command: new, import, export, advance, review, repeat, handoff, continue, dispatch, remind, fail, test-complete, approve, block, archive, or cron",
-                "enum": ["new", "import", "export", "advance", "review", "repeat", "handoff", "continue", "dispatch", "remind", "fail", "test-complete", "approve", "block", "archive", "cron"],
+                "description": "Command: new, import, export, advance, review, repeat, handoff, continue, dispatch, list, remind, fail, test-complete, approve, block, archive, or cron",
+                "enum": ["new", "import", "export", "advance", "review", "repeat", "handoff", "continue", "dispatch", "list", "remind", "fail", "test-complete", "approve", "block", "archive", "cron"],
             },
             "title": {
                 "type": "string",
@@ -1649,6 +1734,18 @@ PLAN_SCHEMA = {
             "file": {
                 "type": "string",
                 "description": "Path to a flat markdown plan spec for 'import' (# Title, global description, ## step title + expansion body per step). For 'export': output path — optional; without it the markdown is returned in the response.",
+            },
+            "status": {
+                "type": "string",
+                "description": "Status filter for 'list' (comma-separated allowed, e.g. 'ready,running').",
+            },
+            "creator": {
+                "type": "string",
+                "description": "Creator filter for 'list' — plan author (a profile name or 'user').",
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Max rows for 'list' (default 20, cap 100). Truncation is reported in the output.",
             },
             "board": {
                 "type": "string",
@@ -1715,6 +1812,9 @@ registry.register(
         step=args.get("step"),
         decision=args.get("decision"),
         file=args.get("file"),
+        status=args.get("status"),
+        creator=args.get("creator"),
+        limit=args.get("limit"),
     ),
     emoji="📋",
 )

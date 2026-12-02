@@ -1045,6 +1045,16 @@ class Task:
     # 2026-11-16 by order: the ambient pointer routed an eddon task's wake to
     # the hermes-agent topic and its workspace under boards/hermes-agent/).
     board: str = "default"
+    # Plan roles resolved at dispatch per §(k)
+    # (2026-11-14-plan-creator-approver-field.md). Stored once, never
+    # recomputed. "user" is a legal value for both; creator == worker with a
+    # different reviewer is the normal worker-authored-plan shape.
+    creator: Optional[str] = None
+    reviewer: Optional[str] = None
+    # Plan step data: ordered JSON step list and the 1-based current step
+    # number (task_stepno). NULL for non-plan tasks.
+    task_steps: Optional[list] = None
+    task_stepno: Optional[int] = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "Task":
@@ -1141,6 +1151,22 @@ class Task:
             ),
             board=(
                 row["board"] if "board" in keys and row["board"] else "default"
+            ),
+            creator=(
+                row["creator"] if "creator" in keys and row["creator"] else None
+            ),
+            reviewer=(
+                row["reviewer"] if "reviewer" in keys and row["reviewer"] else None
+            ),
+            task_steps=(
+                json.loads(row["task_steps"])
+                if "task_steps" in keys and row["task_steps"]
+                else None
+            ),
+            task_stepno=(
+                row["task_stepno"]
+                if "task_stepno" in keys and row["task_stepno"] is not None
+                else None
             ),
         )
 
@@ -4241,20 +4267,24 @@ VALID_SORT_ORDERS: dict[str, str] = {
 }
 
 
-def list_tasks(
-    conn: sqlite3.Connection,
+def _compose_tasks_filter(
     *,
     assignee: Optional[str] = None,
     status: Optional[str] = None,
+    creator: Optional[str] = None,
+    reviewer: Optional[str] = None,
     tenant: Optional[str] = None,
     session_id: Optional[str] = None,
     board: Optional[str] = None,
     include_archived: bool = False,
-    limit: Optional[int] = None,
-    order_by: Optional[str] = None,
     workflow_template_id: Optional[str] = None,
     current_step_key: Optional[str] = None,
-) -> list[Task]:
+) -> tuple[str, list[Any]]:
+    """Shared WHERE-clause builder for ``list_tasks`` / ``count_tasks``.
+
+    Returns ``(where_sql, params)`` with the leading ``WHERE 1=1`` already
+    present so callers can append their own ORDER BY / LIMIT.
+    """
     query = "SELECT * FROM tasks WHERE 1=1"
     params: list[Any] = []
     if board is not None:
@@ -4263,6 +4293,12 @@ def list_tasks(
     if assignee is not None:
         query += " AND assignee = ?"
         params.append(_canonical_assignee(assignee))
+    if creator is not None:
+        query += " AND creator = ?"
+        params.append(creator)
+    if reviewer is not None:
+        query += " AND reviewer = ?"
+        params.append(reviewer)
     if status is not None:
         if isinstance(status, list):
             statuses = status
@@ -4297,6 +4333,68 @@ def list_tasks(
         _wants_archived = "archived" in _statuses
     if not include_archived and not _wants_archived:
         query += " AND status != 'archived'"
+    return query, params
+
+
+def count_tasks(
+    conn: sqlite3.Connection,
+    *,
+    assignee: Optional[str] = None,
+    status: Optional[str] = None,
+    creator: Optional[str] = None,
+    reviewer: Optional[str] = None,
+    tenant: Optional[str] = None,
+    session_id: Optional[str] = None,
+    board: Optional[str] = None,
+    include_archived: bool = False,
+) -> int:
+    """Count tasks matching the same filters as ``list_tasks``.
+
+    Exists for plan-list truncation metadata: the list command returns just
+    the bounded page, and reports how many rows matched overall.
+    """
+    query, params = _compose_tasks_filter(
+        assignee=assignee,
+        status=status,
+        creator=creator,
+        reviewer=reviewer,
+        tenant=tenant,
+        session_id=session_id,
+        board=board,
+        include_archived=include_archived,
+    )
+    count_query = query.replace("SELECT * FROM tasks", "SELECT COUNT(*) FROM tasks", 1)
+    return int(conn.execute(count_query, params).fetchone()[0])
+
+
+def list_tasks(
+    conn: sqlite3.Connection,
+    *,
+    assignee: Optional[str] = None,
+    status: Optional[str] = None,
+    creator: Optional[str] = None,
+    reviewer: Optional[str] = None,
+    tenant: Optional[str] = None,
+    session_id: Optional[str] = None,
+    board: Optional[str] = None,
+    include_archived: bool = False,
+    limit: Optional[int] = None,
+    order_by: Optional[str] = None,
+    workflow_template_id: Optional[str] = None,
+    current_step_key: Optional[str] = None,
+) -> list[Task]:
+    query, params = _compose_tasks_filter(
+        assignee=assignee,
+        status=status,
+        creator=creator,
+        reviewer=reviewer,
+        tenant=tenant,
+        session_id=session_id,
+        board=board,
+        include_archived=include_archived,
+        workflow_template_id=workflow_template_id,
+        current_step_key=current_step_key,
+    )
     if order_by is not None:
         order_by = order_by.strip().lower()
         if order_by not in VALID_SORT_ORDERS:
