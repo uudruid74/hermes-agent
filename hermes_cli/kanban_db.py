@@ -1347,6 +1347,12 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- NULL on legacy rows: resolvers fall back to the created_by/previous_task
     -- chain (see sticky_dispatcher_for_task).
     dispatcher           TEXT,
+    -- Plan roles (t_8d23f0ee phase 3, §(a)/(k)): the agent that authored the
+    -- plan and the one that reviews its steps. NULL on legacy rows (resolved
+    -- at dispatch and recorded on the card). ``created_by`` above is NOT
+    -- overloaded for these — it keeps meaning the importer/actor.
+    creator              TEXT,
+    reviewer             TEXT,
     -- Debug plans attach their plan id to the coding task they exercise.
     plan_kind            TEXT NOT NULL DEFAULT 'normal',
     pre_approved         INTEGER NOT NULL DEFAULT 0,
@@ -2765,6 +2771,14 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         # Sticky dispatcher (t_cc772a4c): NULL on legacy rows — resolvers
         # fall back to the created_by / previous_task ancestor chain.
         _add_column_if_missing(conn, "tasks", "dispatcher", "dispatcher TEXT")
+    if "creator" not in cols:
+        # Plan creator role (t_8d23f0ee §(a)/(k)): NULL on legacy rows — old
+        # cards predate the role columns and carry no creator. ``created_by``
+        # keeps its importer/actor meaning and is not this column.
+        _add_column_if_missing(conn, "tasks", "creator", "creator TEXT")
+    if "reviewer" not in cols:
+        # Plan reviewer role (t_8d23f0ee §(a)/(k)): NULL on legacy rows.
+        _add_column_if_missing(conn, "tasks", "reviewer", "reviewer TEXT")
     if "plan_kind" not in cols:
         _add_column_if_missing(
             conn, "tasks", "plan_kind", "plan_kind TEXT NOT NULL DEFAULT 'normal'"

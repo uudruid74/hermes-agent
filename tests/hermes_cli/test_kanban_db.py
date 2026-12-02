@@ -557,6 +557,8 @@ def test_connect_migrates_legacy_db_before_optional_column_indexes(tmp_path):
     assert "tenant" in task_columns
     assert "idempotency_key" in task_columns
     assert "plan_auto_approve" in task_columns
+    assert "creator" in task_columns
+    assert "reviewer" in task_columns
     assert "run_id" in event_columns
     # And their indexes — the regression scope of this test:
     assert "idx_tasks_session_id" in indexes
@@ -1538,6 +1540,17 @@ def test_unlink_tasks_triggers_recompute_ready(kanban_home):
 # ---------------------------------------------------------------------------
 # _add_column_if_missing / _migrate_add_optional_columns idempotency (#21708)
 # ---------------------------------------------------------------------------
+
+
+def test_fresh_schema_has_plan_role_columns(kanban_home):
+    """New DBs get creator/reviewer columns straight from SCHEMA_SQL."""
+    with kb.connect() as conn:
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}
+    assert "creator" in cols
+    assert "reviewer" in cols
+    # created_by keeps its importer/actor meaning — never overloaded.
+    assert "created_by" in cols
+
 
 def test_add_column_if_missing_is_idempotent_on_race(kanban_home):
     """``_add_column_if_missing`` must swallow 'duplicate column name' errors.
