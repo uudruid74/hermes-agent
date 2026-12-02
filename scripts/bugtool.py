@@ -321,7 +321,7 @@ def _normalize_section_name(value: str) -> str:
     return re.sub(r"[-_]+", " ", value).strip().lower()
 
 
-def resolve_section(requested: str, text: str) -> str:
+def resolve_section(requested: str, text: str, allow_new: bool = False) -> str:
     """Resolve a user-supplied section name to the exact heading to fill.
 
     Priority: explicit alias -> case-insensitive match against headings
@@ -341,6 +341,11 @@ def resolve_section(requested: str, text: str) -> str:
         for section in KNOWN_SECTIONS:
             if _normalize_section_name(section) == target:
                 return section
+    if allow_new:
+        # Evan 2026-12-02: "You add fields with bugtool." A design doc grows
+        # sections that the canonical template never anticipated; `set --add`
+        # creates one instead of dying on the name.
+        return requested.strip()
     die(
         f"unknown section {requested!r} "
         f"(known sections: {', '.join(KNOWN_SECTIONS)})"
@@ -1322,6 +1327,18 @@ def escalate(path: Path, text: str) -> None:
         print(f"escalated to Evan: {path}")
 
 
+def _section(name: str, text: Optional[str]) -> str:
+    """Render one '## Section' block, filling it at create time.
+
+    Evan 2026-12-02: "We are still filling in bugs by having bugtool create a
+    skeleton and then you fill that out manually. I want that STOPPED!"  A
+    section given at ``new`` time is written in full; a section omitted stays
+    empty for a later ``bugtool set``.
+    """
+    body = (text or "").strip()
+    return f"## {name}\n\n{body}\n\n"
+
+
 def cmd_new(args: argparse.Namespace) -> None:
     project = normalize_project(args.project)
     slug = normalize_slug(strip_date_prefix(args.slug))
@@ -1387,17 +1404,17 @@ def cmd_new(args: argparse.Namespace) -> None:
                 assignee=args.assignee,
                 session=session,
                 tags=tags_from_args(args),
-                summary="",
+                summary=(args.summary or "").strip(),
             )
             + f"\n# {args.title}\n\n"
-            "## Description\n\n\n"
-            "## How To Reproduce\n\n\n"
-            "## Expected Behavior\n\n\n"
-            "## Actual Behavior\n\n\n"
-            "## Comments\n\n\n"
-            "## Supporting Evidence\n\n\n"
-            "## Approved to run\n\n- [ ] approved by Evan (check this box ONLY after reviewing the fix spec)\n"
-            "## Kanban tasks\n\n",
+            + _section("Description", args.description)
+            + _section("How To Reproduce", args.repro)
+            + _section("Expected Behavior", args.expected)
+            + _section("Actual Behavior", args.actual)
+            + _section("Comments", "")
+            + _section("Supporting Evidence", "")
+            + "## Approved to run\n\n- [ ] approved by Evan (check this box ONLY after reviewing the fix spec)\n"
+            + "## Kanban tasks\n\n",
             encoding="utf-8",
         )
     # Auto-commit the new bug file so it lands in vault history immediately
@@ -1419,13 +1436,95 @@ def cmd_set(args: argparse.Namespace) -> None:
     path = bug_path(args.file)
     with locked_root():
         text = path.read_text(encoding="utf-8")
-        section = resolve_section(args.section, text)
+        section = resolve_section(args.section, text, allow_new=getattr(args, "add", False))
         updated = replace_section(text, section, args.text)
         path.write_text(updated, encoding="utf-8")
         created = maybe_dispatch_locked(path, updated)
     print(f"set {section}: {path}")
     if not created and required_complete(updated):
         print("dispatch deferred: a live task exists or four failures require manual redispatch")
+
+
+def cmd_field(args: argparse.Namespace) -> None:
+    """Set or add ONE frontmatter field.
+
+    Evan 2026-12-02: "You fill in the fields with bugtool. You change fields
+    with bugtool. You add fields with bugtool. No more direct manipulation of
+    the files!"  ``set`` owns the ``##`` sections; ``field`` owns the YAML
+    block. Legacy alias keys are canonicalised, so a free-handed ``created:``
+    rewrites ``date:`` instead of adding a second key. An unknown key is
+    ADDED, never rejected — that is the "add fields" half of the rule.
+    """
+    path = bug_path(args.file)
+    raw_key = args.key.strip()
+    key = FRONTMATTER_ALIASES.get(raw_key) or raw_key
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+        die(f"invalid frontmatter key: {raw_key!r}")
+    value = "" if args.value is None else str(args.value).strip()
+    with locked_root():
+        text = path.read_text(encoding="utf-8")
+        if not text.startswith("---"):
+            die("bug file has no frontmatter block")
+        try:
+            end = text.index("\n---", 3)
+        except ValueError:
+            die("bug file frontmatter is unterminated")
+        if key == "tags":
+            inner = value
+            if inner.startswith("[") and inner.endswith("]"):
+                inner = inner[1:-1]
+            items = [p.strip().strip('"').strip("'") for p in inner.split(",") if p.strip()]
+            rendered = _fmt_list(items) if items else "tags: []"
+        else:
+            # Double quotes are the delimiter; keep the value renderable so a
+            # quote inside a title can never truncate the YAML.
+            safe = value.replace('"', "'")
+            rendered = f'{key}: "{safe}"'
+        body_lines = text[:end].splitlines()
+        out: list[str] = [body_lines[0]]  # keep the opening '---'
+        replaced = False
+        i = 1
+        while i < len(body_lines):
+            line = body_lines[i]
+            if not line.startswith((" ", "\t")) and ":" in line:
+                existing = line.split(":", 1)[0].strip()
+                if existing == key:
+                    out.append(rendered)
+                    replaced = True
+                    i += 1
+                    # block-form value: drop its indented continuation lines
+                    while i < len(body_lines) and body_lines[i].startswith((" ", "\t")):
+                        i += 1
+                    continue
+            out.append(line)
+            i += 1
+        if not replaced:
+            out.append(rendered)
+        new_text = "\n".join(out) + text[end:]
+        path.write_text(new_text, encoding="utf-8")
+        maybe_dispatch_locked(path, new_text)
+    print(f"field {key}: {path}")
+
+
+def cmd_unset(args: argparse.Namespace) -> None:
+    """Remove ONE ``##`` section, heading included.
+
+    The other half of "you change fields with bugtool": ``set`` can replace a
+    section's body and ``set --add`` can create one, but nothing could delete
+    one, so removing a struck section always meant editing the file by hand.
+    """
+    path = bug_path(args.file)
+    with locked_root():
+        text = path.read_text(encoding="utf-8")
+        section = resolve_section(args.section, text)
+        pattern = rf"(?ms)^## {re.escape(section)}\n.*?(?=^## |\Z)"
+        new_text = re.sub(pattern, "", text, count=1)
+        if new_text == text:
+            die(f"section {section!r} not found")
+        new_text = re.sub(r"\n{3,}", "\n\n", new_text)
+        path.write_text(new_text, encoding="utf-8")
+        maybe_dispatch_locked(path, new_text)
+    print(f"unset {section}: {path}")
 
 
 def cmd_link_task(args: argparse.Namespace) -> None:
@@ -2033,6 +2132,11 @@ def parser() -> argparse.ArgumentParser:
     new.add_argument("--assignee", default="")
     new.add_argument("--tags", default="")
     new.add_argument("--severity", default="normal", choices=["normal", "high"])
+    new.add_argument("--description", default=None, help="## Description text (fill at create time)")
+    new.add_argument("--repro", default=None, help="## How To Reproduce text")
+    new.add_argument("--expected", default=None, help="## Expected Behavior text")
+    new.add_argument("--actual", default=None, help="## Actual Behavior text")
+    new.add_argument("--summary", default=None, help="frontmatter summary (one line)")
     new.set_defaults(func=cmd_new)
     fix = commands.add_parser("fix-tags", help="repair broken tags frontmatter in existing bug files")
     fix.add_argument("project", nargs="?")
@@ -2056,7 +2160,29 @@ def parser() -> argparse.ArgumentParser:
     set_cmd.add_argument("file")
     set_cmd.add_argument("section")
     set_cmd.add_argument("text")
+    set_cmd.add_argument(
+        "--add",
+        action="store_true",
+        help="allow a section name that is not in the canonical template (appended when absent)",
+    )
     set_cmd.set_defaults(func=cmd_set)
+    field_cmd = commands.add_parser(
+        "field",
+        help=(
+            "set or ADD one frontmatter field (complements `set`, which owns "
+            "## sections). Legacy keys are canonicalised; unknown keys are added."
+        ),
+    )
+    field_cmd.add_argument("file")
+    field_cmd.add_argument("key")
+    field_cmd.add_argument("value", nargs="?")
+    field_cmd.set_defaults(func=cmd_field)
+    unset_cmd = commands.add_parser(
+        "unset", help="remove one ## section (heading included)"
+    )
+    unset_cmd.add_argument("file")
+    unset_cmd.add_argument("section")
+    unset_cmd.set_defaults(func=cmd_unset)
     link = commands.add_parser("link-task")
     link.add_argument("file")
     link.add_argument("task_id")

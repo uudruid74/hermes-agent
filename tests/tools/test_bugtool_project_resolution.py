@@ -10,7 +10,6 @@ an empty list or creating a shadow directory.
 Mutation-verify: tests 2 and 3 FAIL against the committed code (which returned
 the caller's casing verbatim and mkdir'd a shadow dir).
 """
-import argparse
 import importlib.util
 import subprocess
 import threading
@@ -87,9 +86,8 @@ def test_normalize_project_wrong_case_unknown_dies(monkeypatch, tmp_path):
 def test_cmd_new_unknown_project_refuses_and_creates_nothing(monkeypatch, tmp_path):
     bugtool, projects_root, _ = load_bugtool(monkeypatch, tmp_path)
     (projects_root / "hermes-agent").mkdir(parents=True)
-    args = argparse.Namespace(
-        project="Ragamuffin", slug="some-slug", title="A title",
-        assignee="neo", tags="", severity="normal",
+    args = bugtool.parser().parse_args(
+        ["new", "Ragamuffin", "some-slug", "A title", "--assignee", "neo"]
     )
     with pytest.raises(SystemExit) as exc:
         bugtool.cmd_new(args)
@@ -104,9 +102,10 @@ def test_cmd_new_canonical_slug_writes_into_existing_dir(monkeypatch, tmp_path):
     # cmd_new auto-commits to the real vault via subprocess; cut git off
     # completely so this test can never touch /home/ekl/vault.
     calls = neutralise_subprocess(monkeypatch, bugtool)
-    args = argparse.Namespace(
-        project="hermes-agent", slug="some-slug", title="A title",
-        assignee="neo", tags="", severity="normal",
+    # Built from the real parser: a hand-built Namespace silently drifts from
+    # cmd_new's CLI contract the moment a flag is added (it missed --summary).
+    args = bugtool.parser().parse_args(
+        ["new", "hermes-agent", "some-slug", "A title", "--assignee", "neo"]
     )
     bugtool.cmd_new(args)
     # cmd_new attempts its vault auto-commit via git; with the whole
