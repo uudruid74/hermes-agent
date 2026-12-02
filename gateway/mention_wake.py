@@ -239,12 +239,33 @@ def _dispatch_wake(
         # Inbound (a human's mention): NO-OP by design — Telegram already
         # delivered the message. Unreachable (fire_mention_wakes returns []).
         wrapped = ""
+    # H7 twin-row family (bug 2026-10-27): the child `hermes send -t` must
+    # see the live session env (platform/chat/thread) so its same-topic
+    # visible-copy suppression fires — otherwise the visible copy posts into
+    # the same topic and the target's gateway ingests it as a second user
+    # row (one wake = two rows). Bridge the session ContextVars onto the
+    # child env with the same mechanism every other subprocess uses
+    # (tools/environments/local.py _inject_session_context_env).
+    env = os.environ.copy()
+    try:
+        from tools.environments.local import _inject_session_context_env
+
+        _inject_session_context_env(env)
+    except Exception:
+        pass
+    # Mirror sender stamp: pin the TRUE sender explicitly. The visible-copy
+    # child runs under the target profile's home (HERMES_HOME switch in
+    # send_cmd._select_user_target_profile), so USERNAME there resolves to
+    # the target. This var survives the chain (dispatch -> -t process ->
+    # detached -u copy) and the mirror block uses it as the source label.
+    env.setdefault("HERMES_SEND_MIRROR_SOURCE", sender)
     try:
         run = subprocess.run(
             ["hermes", "send", "-t", target, "--json", wrapped],
             capture_output=True,
             text=True,
             timeout=60,
+            env=env,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         logger.warning("mention wake to %s failed to launch: %s", profile, exc)

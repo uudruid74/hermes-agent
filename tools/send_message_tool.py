@@ -664,7 +664,25 @@ def _handle_send(args, mirror_role=""):
             try:
                 from gateway.mirror import mirror_to_session
                 from gateway.session_context import get_session_env
-                source_label = get_session_env("HERMES_SESSION_PLATFORM", "cli")
+                # Mirror sender stamp (bug 2026-10-27 twin family): the mirror
+                # must carry the TRUE SENDER, never the target's own name. A
+                # delivery mirror is written by a child process that runs under
+                # the target profile's home (HERMES_HOME switch), so bare
+                # USERNAME there resolves to the target — that is how the
+                # "[zephyr]" stamp happened. The wake dispatcher pins the real
+                # sender via HERMES_SEND_MIRROR_SOURCE; fall back to the
+                # session user name / USERNAME for deliveries, and keep the
+                # platform label for genuine agent replies (assistant).
+                mirror_source = os.environ.get("HERMES_SEND_MIRROR_SOURCE") or ""
+                if not mirror_source and mirror_role == "user":
+                    mirror_source = (
+                        get_session_env("HERMES_SESSION_USER_NAME", "")
+                        or os.environ.get("USERNAME", "")
+                    )
+                source_label = (
+                    mirror_source
+                    or get_session_env("HERMES_SESSION_PLATFORM", "cli")
+                )
                 user_id = get_session_env("HERMES_SESSION_USER_ID", "") or None
                 if mirror_to_session(
                     platform_name,

@@ -146,3 +146,78 @@ def test_run_py_outbound_scan_is_wired():
 def test_listen_prompt_posts_to_session_chat():
     src = _read("/home/ekl/.hermes/hermes-agent/tools/set_session_tool.py")
     assert "_post_listen_prompt(agent, listen)" in src, "the listen prompt must go out to the channel as a regular message (Evan: 'the prompt parameter is the message that is supposed to go out')"
+
+
+# ── twin-row regression: _dispatch_wake must inject session env + true sender ─
+
+def test_dispatch_wake_injects_session_env_and_true_sender(monkeypatch):
+    """Manifestation B (bug 2026-10-27): the `hermes send -t` subprocess must
+    receive the live session env (so same-topic visible-copy suppression fires
+    in the child) and pin the TRUE sender — never the target's own identity —
+    via HERMES_SEND_MIRROR_SOURCE."""
+    import subprocess as sp
+
+    from gateway.mention_wake import _dispatch_wake
+
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs.get("env")
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"success": true, "status": "delivered"}',
+            stderr="",
+        )
+
+    monkeypatch.setattr(sp, "run", fake_run)
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
+    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "-1004406953125")
+    monkeypatch.setenv("HERMES_SESSION_THREAD_ID", "6")
+    monkeypatch.setenv("USERNAME", "wintermute")
+
+    ok = _dispatch_wake(
+        "neo", "neo:telegram:-1004406953125:6",
+        "ping @neodaxbot", carry_content=True,
+    )
+    assert ok is True
+    assert captured["cmd"][:3] == ["hermes", "send", "-t"]
+    env = captured["env"]
+    assert env is not None, "subprocess must receive an explicit env"
+    assert env.get("HERMES_SESSION_PLATFORM") == "telegram"
+    assert env.get("HERMES_SESSION_CHAT_ID") == "-1004406953125"
+    assert env.get("HERMES_SESSION_THREAD_ID") == "6"
+    assert env.get("HERMES_SEND_MIRROR_SOURCE") == "wintermute", (
+        "mirror sender stamp must be the true sender, never the target"
+    )
+
+
+def test_dispatch_wake_sender_falls_back_to_username(monkeypatch):
+    """When no session user name exists, USERNAME is the sender identity."""
+    import subprocess as sp
+
+    from gateway.mention_wake import _dispatch_wake
+
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["env"] = kwargs.get("env")
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"success": true, "status": "delivered"}',
+            stderr="",
+        )
+
+    monkeypatch.setattr(sp, "run", fake_run)
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
+    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "-1004406953125")
+    monkeypatch.setenv("HERMES_SESSION_THREAD_ID", "6")
+    monkeypatch.delenv("HERMES_SESSION_USER_NAME", raising=False)
+    monkeypatch.setenv("USERNAME", "zephyr")
+
+    ok = _dispatch_wake(
+        "neo", "neo:telegram:-1004406953125:6",
+        "ping @neodaxbot", carry_content=True,
+    )
+    assert ok is True
+    assert captured["env"].get("HERMES_SEND_MIRROR_SOURCE") == "zephyr"
