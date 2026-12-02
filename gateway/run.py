@@ -14665,16 +14665,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanStartupSyncMixin, Ga
         # wakes (mention ≡ tell). Runs after auth so unauthorized senders
         # cannot trigger wakes; internal events and channel-context/backfill
         # are never scanned (real message text only).
+        #
+        # NO-OP since Evan 2026-12-02: "You don't need to call hermes send at
+        # all! … Telegram will deliver it." A human's mention is already
+        # delivered to the agent by topic routing; the wake only wrapped the
+        # user's message. The agent→agent channel (agent output mentioning
+        # another agent) is the live path — see the outbound scan below.
         if not is_internal:
             try:
                 from gateway.mention_wake import fire_mention_wakes
 
-                # Identity from the gateway's hosted profile, NOT
-                # source.profile: SessionSource.profile is populated only for
-                # multiplexing gateways and is None on single-profile ones —
-                # passing it made the scanner fail quiet on every message
-                # (2026-12-02). source.profile wins when present (correct for
-                # multiplexers); the hosted profile is the fallback.
                 fire_mention_wakes(
                     event,
                     self_profile=getattr(source, "profile", None) or self._active_profile_name(),

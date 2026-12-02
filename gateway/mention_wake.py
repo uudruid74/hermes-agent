@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
-"""Mention wake: a profile-name mention on a real message acts as a tell.
+"""Mention wake: an agent's OUTPUT that names another agent acts as a tell.
 
-Phase 2, t_4aacbaac step 4. When inbound group/topic text names registered
-profile names/aliases, fire a topic-anchored wake for each hit — reusing the
-same delivery path as ``tell`` (``hermes send -t`` with an explicit
-``profile:platform:chat:thread`` target), so the woken agent's session lives
-in the same topic.
+Evan 2026-12-02, the ruling that shapes this module:
 
-Guards (Evan rulings / spec):
-- REAL message text only. Quoted material, observed-group context, and
-  memory-injected content are data, not commands — the scan runs on
-  ``event.text`` only, never on channel context/backfill.
-- Never wake an agent for its own message (self-mention skip).
-- Rate-limit per (topic, profile) pair so a chatty exchange cannot storm
-  wakes.
+- USER messages are never touched. A human's @-mention is delivered to the
+  agent by the platform itself ("Telegram will deliver it"). ``fire_mention_wakes``
+  is therefore a NO-OP — it must not call ``hermes send``, must not wrap the
+  user's text, must not add the sender's name anywhere. There is no inbound
+  wake.
+- The ONLY wake is AGENT→AGENT: when an agent's own output @-mentions another
+  agent. Telegram never delivers one bot's message to another bot, so the
+  sender's gateway is the sole place that ever sees the text, and the wake
+  (``hermes send -t`` carrying the agent's text verbatim) is the target's only
+  channel. No envelope, no nudge, no reply directive.
+
+Guards carried forward:
+- REAL message text only; envelopes/transport are never scanned (a quoted
+  mention re-fires storms).
+- Never wake an agent for its own output (self-mention skip).
+- Rate-limit per (topic, profile) pair.
 """
 
 from __future__ import annotations
@@ -104,74 +109,20 @@ def fire_mention_wakes(
     self_profile: Optional[str] = None,
     limiter: Optional[MentionWakeLimiter] = None,
 ) -> list[str]:
-    """Wake every registered profile mentioned in a real message.
+    """NO-OP (Evan 2026-12-02: "You don't need to call hermes send at all! I just
+    told you. Telegram will deliver it").
 
-    Returns the list of profiles actually woken (after self-skip and rate
-    limiting). Never raises — a failure logs and is skipped so message flow
-    is never broken by the wake path.
+    A human's message that @-mentions an agent is ALREADY delivered to that
+    agent by the platform — the topic routes it. The wake existed to work
+    around a delivery that was never missing, and its payload was a wrapper
+    around the user's message ("X mentioned you in this topic…"), which Evan
+    explicitly forbade: "Do not wrap my messages", "Do not touch the user
+    messages at all".
+
+    Kept as a named no-op so call sites and tests keep working and the
+    reasoning survives; the mention→agent channel is pure topic routing.
     """
-    if getattr(event, "internal", False):
-        return []
-    # Agent wake deliveries are transport, not conversation: their envelope
-    # names the sender ("Incoming message from X"), so scanning them re-wakes
-    # the sender and the agents ping-pong unboundedly (2026-12-01 storm).
-    if getattr(event, "wake_delivery", False):
-        return []
-    text = getattr(event, "text", None)
-    if not text:
-        return []
-    # Transport is not conversation: a tell/wake envelope ("Incoming message
-    # from X follows:") is never scanned — its payload quotes prior messages
-    # WITH their mentions, and scanning it re-fires those mentions into an
-    # exponential nest (the 2026-12-01 duplicate-tell storm). Only real
-    # message text is scanned; a message that merely CONTAINS a quoted
-    # envelope (e.g. Evan pasting one) still scans normally.
-    if text.lstrip().startswith("Incoming message from ") and " follows:" in text[:80]:
-        return []
-    topic_key = _topic_key(event)
-    if topic_key is None:
-        return []
-    try:
-        from gateway.mention_aliases import load_registry
-
-        registry = load_registry()
-    except Exception:
-        logger.warning("mention wake scan skipped: registry unavailable", exc_info=True)
-        return []
-
-    woken: list[str] = []
-    limiter = limiter or _DEFAULT_LIMITER
-    self_profile = (self_profile or "").strip().lower()
-    if not self_profile:
-        # Without an identity we cannot know which profile this gateway
-        # hosts; firing anyway re-creates the per-gateway fan-out. Fail
-        # quiet — the mention still reaches the agent via topic routing.
-        logger.debug("mention wake skipped: gateway profile unknown")
-        return []
-    for profile in registry.mentions(text):
-        # Exactly-once across the fleet (Evan 2026-12-01): every gateway sees
-        # the same topic message, so each fires ONLY for the profile it
-        # hosts. The old fire-everyone-else shape sent one copy per active
-        # gateway (the duplicate tells).
-        if profile != self_profile:
-            continue
-        if not limiter.allow(topic_key, profile):
-            continue
-        target = _wake_target(profile, event)
-        if not target:
-            continue
-        try:
-            if _dispatch_wake(
-                profile, target, text, sender_name=_sender_name(event)
-            ):
-                woken.append(profile)
-        except Exception:
-            # The wake is best-effort: a failure must never break message
-            # flow (the docstring promises "never raises"). subprocess.run is
-            # wrapped inside _dispatch_wake, but a mock/misconfiguration can
-            # still raise — log and continue rather than propagate.
-            logger.warning("mention wake dispatch failed for %s", profile, exc_info=True)
-    return woken
+    return []
 
 
 def fire_agent_output_mention_wakes(
@@ -225,40 +176,12 @@ def fire_agent_output_mention_wakes(
     return woken
 
 
-def _reply_directive(text: str, sender: str) -> str:
-    """Instruction telling a woken agent to reply by mentioning the sender.
-
-    The wire handle is preferred (``@wintermutedaxbot``) because that is what
-    the target must type; the internal profile name is the fallback. Returns
-    "" when no handle is known, so the payload never names a wrong target.
-    """
-    handle = None
-    try:
-        from gateway.mention_aliases import load_registry
-
-        handle = load_registry().handle_for(sender)
-    except Exception:
-        handle = None
-    who = f"@{handle}" if handle else sender
-    return (
-        f"Reply by mentioning {who} in your response, so the sender receives "
-        f"your answer in the same topic."
-    )
-
-
-def _sender_name(event) -> Optional[str]:
-    """Display name of the human sender, for the inbound nudge text."""
-    src = getattr(event, "source", None)
-    return (getattr(src, "user_name", None) or "").strip() or None
-
-
 def _dispatch_wake(
     profile: str,
     target: str,
     text: str,
     *,
     carry_content: bool = False,
-    sender_name: Optional[str] = None,
 ) -> bool:
     """Deliver the mention wake via the verified ``hermes send -t`` path.
 
@@ -276,37 +199,19 @@ def _dispatch_wake(
     mentions quoted inside it.
     """
     sender = (os.environ.get("USERNAME") or "gateway").strip()
-    # Reply directive for the OUTBOUND (bot→bot) wake: the target can never
-    # see the original topic message, so without an explicit instruction it
-    # answers in its own session and the sender never learns the result
-    # (Evan 2026-12-02: "the mention should explicitly say that the reply
-    # must include a mention of the calling agent"). Wire handle, not the
-    # internal profile name, because the target replies with a mention.
-    reply = _reply_directive(text, sender)
     if carry_content:
-        wrapped = (
-            f"Incoming message from {sender} follows:\n"
-            "---\n"
-            f"{text}\n"
-            "---\n"
-            f"{reply}"
-        )
+        # Agent→agent wake (Evan 2026-12-02): the ONLY wake we send. Telegram
+        # never delivers one bot's message to another bot, so this is the
+        # target's sole channel — it carries the agent's own text verbatim.
+        # No envelope, no nudge, no reply directive, no invented identity:
+        # "Do not touch the user messages", "No reply directive", "You will
+        # not add my name anywhere."
+        wrapped = text
     else:
-        # Inbound wake (a HUMAN's mention): a turn trigger, not a delivery.
-        # The agent already sees the message in the topic, so the payload
-        # carries NO message content and NO mention handles (a quoted handle
-        # re-fires the scan). It must name the HUMAN sender, never the agent
-        # itself — the old text said "{self} mentioned you", which for a
-        # self-mention read "wintermute mentioned you" ABOUT wintermute
-        # (Evan 2026-12-02: "Telling you that you mentioned yourself").
-        sender = (
-            (sender_name or "").strip()
-            or (os.environ.get("USERNAME") or "gateway").strip()
-        )
-        wrapped = (
-            f"{sender} mentioned you in this topic. The message is already in "
-            f"your context — read it there and respond if it is addressed to you."
-        )
+        # Inbound (a human's mention): NO-OP by design — Telegram already
+        # delivered the message. This branch is unreachable (fire_mention_wakes
+        # returns []); kept empty rather than building any wrapper.
+        wrapped = ""
     try:
         run = subprocess.run(
             ["hermes", "send", "-t", target, "--json", wrapped],

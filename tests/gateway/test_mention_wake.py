@@ -74,24 +74,17 @@ class TestFireMentionWakes:
         with patch("gateway.mention_aliases.load_registry", return_value=REGISTRY):
             yield
 
-    def test_gateway_wakes_only_its_own_profile(self):
-        """Exactly-once across the fleet (Evan 2026-12-01): every gateway sees
-        the same topic message, so each fires ONLY for the profile it hosts.
-        The old fire-everyone-else shape sent one copy per active gateway."""
+    def test_user_mention_of_two_agents_is_a_no_op(self):
+        """Evan 2026-12-02: user mentions are delivered by the platform. Two
+        agents named in one message still produce no gateway wake."""
         calls = []
         with patch("gateway.mention_wake.subprocess.run", side_effect=_fake_run(calls)):
             woken = fire_mention_wakes(
                 _group_event("hey @clearview_hermes_bot and @neodaxbot"),
                 self_profile="gopher",
             )
-        # Exactly-once across the fleet: this gateway hosts gopher, so it wakes
-        # ONLY gopher. The wake target for gopher resolves to gopher's handle
-        # (Clearview_hermes_bot), and the wake is delivered via `hermes send -t`
-        # to the target profile's chat — not to a handle. The test's target
-        # string is profile:platform:chat:thread.
-        assert woken == ["gopher"]
-        assert len(calls) == 1
-        assert "gopher:telegram:-1001234567890:6" in calls[0]
+        assert woken == []
+        assert calls == []
 
     def test_other_profiles_never_fired_by_this_gateway(self):
         calls = []
@@ -103,20 +96,22 @@ class TestFireMentionWakes:
         assert woken == []
         assert calls == []
 
-    def test_own_profile_mentioned_is_woken(self):
+    def test_user_mention_is_a_no_op(self):
+        """Evan 2026-12-02: a HUMAN's mention is delivered by Telegram itself.
+        The gateway must not wake, must not call hermes send, must not wrap
+        the user's text, must not add the sender's name anywhere."""
         calls = []
         with patch("gateway.mention_wake.subprocess.run", side_effect=_fake_run(calls)):
             woken = fire_mention_wakes(
                 _group_event("@neodaxbot reporting in"),
                 self_profile="neo",
             )
-        assert woken == ["neo"]
-        assert len(calls) == 1
+        assert woken == []
+        assert calls == []
 
-    def test_unknown_gateway_profile_fires_nothing(self):
-        """Without an identity the gateway cannot know whom it hosts; firing
-        anyway re-creates the per-gateway fan-out. Fail quiet — the mention
-        still reaches the agent via topic routing."""
+    def test_user_mention_no_op_even_with_unknown_profile(self):
+        """The no-op holds regardless of gateway identity — there is no
+        inbound path left to gate."""
         calls = []
         with patch("gateway.mention_wake.subprocess.run", side_effect=_fake_run(calls)):
             woken = fire_mention_wakes(
@@ -126,10 +121,9 @@ class TestFireMentionWakes:
         assert woken == []
         assert calls == []
 
-    def test_wake_is_a_nudge_not_a_resend(self):
-        """Evan 2026-12-01: "Agents already get the message when mentioned,
-        so don't resend it via tell." The wake payload must carry NO message
-        content and no mention handles (a quoted handle re-fires the scan)."""
+    def test_user_message_is_never_rewritten(self):
+        """The user's text must reach the agent untouched: no envelope, no
+        nudge, no "mentioned you" wrapper, no reply directive."""
         calls = []
         limiter = MentionWakeLimiter(min_interval=0.0)
         with patch("gateway.mention_wake.subprocess.run", side_effect=_fake_run(calls)):
@@ -138,11 +132,7 @@ class TestFireMentionWakes:
                 self_profile="neo",
                 limiter=limiter,
             )
-        assert len(calls) == 1
-        payload = calls[0][-1]
-        assert "readme draft" not in payload
-        assert "@neodaxbot" not in payload
-        assert "mentioned you" in payload
+        assert calls == []
 
     def test_dm_message_no_wake(self):
         calls = []
@@ -172,7 +162,9 @@ class TestFireMentionWakes:
         assert woken == []
         assert calls == []
 
-    def test_rate_limit_per_topic_profile(self):
+    def test_user_mentions_never_rate_limited_because_never_woken(self):
+        """No inbound wakes means the limiter is never consulted for a human
+        mention — the (topic, profile) budget stays untouched."""
         calls = []
         limiter = MentionWakeLimiter(min_interval=60.0)
         with patch("gateway.mention_wake.subprocess.run", side_effect=_fake_run(calls)):
@@ -182,9 +174,9 @@ class TestFireMentionWakes:
             second = fire_mention_wakes(
                 _group_event("@gopher two"), self_profile="gopher", limiter=limiter
             )
-        assert first == ["gopher"]
+        assert first == []
         assert second == []
-        assert len(calls) == 1
+        assert calls == []
 
     def test_different_topics_not_rate_limited_together(self):
         calls = []
@@ -198,8 +190,9 @@ class TestFireMentionWakes:
                 self_profile="gopher",
                 limiter=limiter,
             )
-        assert first == ["gopher"]
-        assert second == ["gopher"]
+        assert first == []
+        assert second == []
+        assert calls == []
 
     def test_failed_dispatch_not_reported_woken(self):
         def _fail(cmd, **kwargs):
@@ -268,9 +261,9 @@ class TestNamingIsNotMentioning:
         assert woken == []
         dispatch.assert_not_called()
 
-    def test_at_mention_still_wakes(self):
-        # Fresh limiter: the module-global default is process-wide and earlier
-        # tests in this file already consumed the (topic, profile) budget.
+    def test_at_mention_is_a_no_op(self):
+        """Evan 2026-12-02: an @-mention in a USER message is not our concern
+        — the platform delivers it. No wake, no dispatch, no limiter spend."""
         limiter = MentionWakeLimiter(min_interval=0.0)
         with patch("gateway.mention_wake._dispatch_wake", return_value=True) as dispatch:
             woken = fire_mention_wakes(
@@ -278,8 +271,8 @@ class TestNamingIsNotMentioning:
                 self_profile="gopher",
                 limiter=limiter,
             )
-        assert woken == ["gopher"]
-        assert dispatch.call_count == 1
+        assert woken == []
+        dispatch.assert_not_called()
 
     def test_envelope_prefix_text_is_never_scanned(self):
         """Transport guard: a payload whose text BEGINS with a tell envelope is
@@ -295,7 +288,9 @@ class TestNamingIsNotMentioning:
         assert woken == []
         dispatch.assert_not_called()
 
-    def test_pasted_envelope_inside_message_still_scans(self):
+    def test_pasted_envelope_inside_user_message_still_no_op(self):
+        """Evan 2026-12-02: even a user message that merely CONTAINS a pasted
+        envelope produces no wake — the inbound path is gone entirely."""
         paste = (
             "We are still getting duplicate tells ...\n---\n"
             "Incoming message from gopher follows:\n---\n"
@@ -306,8 +301,8 @@ class TestNamingIsNotMentioning:
             woken = fire_mention_wakes(
                 _group_event(paste), self_profile="gopher", limiter=limiter
             )
-        assert woken == ["gopher"]
-        assert dispatch.call_count == 1
+        assert woken == []
+        dispatch.assert_not_called()
 
     def test_wake_delivery_events_are_never_scanned(self):
         """A delivery carrying '@' is still transport, never a new mention."""
