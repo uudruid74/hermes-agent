@@ -10,9 +10,12 @@ Arguments (all optional):
 """
 
 import json
+import logging
 import os
 import re
 from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
 
 
 # Map ego words to mood deltas
@@ -370,6 +373,9 @@ def _post_to_session_chat(agent, message: str) -> None:
     gateway adapter (in-process, best-effort, never raises).
 
     Used by the listen command (phase 2) and the set_session params echo.
+    Every bail path logs at WARNING (2026-12-02: the prompt silently never
+    went out and every path below swallowed the reason — silent failures are
+    banned; this function is the regression guard).
     """
     if not message:
         return
@@ -384,19 +390,29 @@ def _post_to_session_chat(agent, message: str) -> None:
         chat_id = get_session_env("HERMES_SESSION_CHAT_ID", "").strip()
         thread_id = get_session_env("HERMES_SESSION_THREAD_ID", "").strip()
         if not platform_name or not chat_id:
+            logger.warning(
+                "session chat post dropped: no destination (platform=%r chat_id=%r thread=%r)",
+                platform_name, chat_id, thread_id,
+            )
             return
         send_metadata = {"thread_id": thread_id} if thread_id else None
 
         runner = _gateway_runner_ref()
         if runner is None:
+            logger.warning("session chat post dropped: no live gateway runner")
             return
         from gateway.config import Platform
 
         try:
             adapter = runner.adapters.get(Platform(platform_name))
         except (ValueError, KeyError):
+            logger.warning("session chat post dropped: unknown platform %r", platform_name)
             return
         if adapter is None:
+            logger.warning(
+                "session chat post dropped: no adapter for %r (have %s)",
+                platform_name, list(getattr(runner, "adapters", {}) or {}),
+            )
             return
 
         loop = None
@@ -405,17 +421,21 @@ def _post_to_session_chat(agent, message: str) -> None:
         except RuntimeError:
             loop = getattr(runner, "_gateway_loop", None)
         if loop is not None and not loop.is_closed():
-            safe_schedule_threadsafe(
+            fut = safe_schedule_threadsafe(
                 adapter.send(chat_id, message, metadata=send_metadata), loop,
-                logger=None,
+                logger=logger,
                 log_message="session chat post failed",
+                log_level=logging.WARNING,
             )
+            if fut is None:
+                logger.warning("session chat post failed to schedule for %s:%s", chat_id, thread_id)
         else:
             from model_tools import _run_async
 
             _run_async(adapter.send(chat_id, message, metadata=send_metadata))
+        logger.info("session chat post -> %s:%s (%d chars)", chat_id, thread_id, len(message))
     except Exception:
-        pass
+        logger.warning("session chat post failed", exc_info=True)
 
 
 def _send_params_system_message(agent, params: dict) -> None:

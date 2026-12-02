@@ -37,9 +37,8 @@ def _platform_value(platform) -> str:
     return str(val or "").strip()
 
 
-def _topic_key(event) -> Optional[str]:
+def _topic_key_from_source(source) -> Optional[str]:
     """Return a stable topic key for shared chats; None for DM/unknown."""
-    source = getattr(event, "source", None)
     if source is None:
         return None
     chat_type = str(getattr(source, "chat_type", "") or "").strip().lower()
@@ -53,9 +52,15 @@ def _topic_key(event) -> Optional[str]:
     return f"{platform}:{chat_id}:{thread_id}"
 
 
-def _wake_target(profile: str, event) -> Optional[str]:
-    """Build ``profile:platform:chat[:thread]`` from the event's chat."""
+def _topic_key(event) -> Optional[str]:
+    """Return a stable topic key for shared chats; None for DM/unknown."""
     source = getattr(event, "source", None)
+    return _topic_key_from_source(source)
+
+
+def _wake_target(profile: str, event_or_source) -> Optional[str]:
+    """Build ``profile:platform:chat[:thread]`` from the event/source chat."""
+    source = getattr(event_or_source, "source", event_or_source)
     if source is None:
         return None
     platform = _platform_value(getattr(source, "platform", None))
@@ -160,25 +165,89 @@ def fire_mention_wakes(
     return woken
 
 
-def _dispatch_wake(profile: str, target: str, text: str) -> bool:
+def fire_agent_output_mention_wakes(
+    text: Optional[str],
+    source,
+    *,
+    self_profile: Optional[str] = None,
+    limiter: Optional[MentionWakeLimiter] = None,
+) -> list[str]:
+    """Wake every profile an agent's OUTPUT @-mentions (the agent→agent channel).
+
+    Outbound counterpart of :func:`fire_mention_wakes`. The inbound scanner
+    runs in every gateway that sees a human's message and fires only for each
+    gateway's own profile (exactly-once). Agent output is different: Telegram
+    never delivers one bot's message to another bot, so NO peer gateway ever
+    sees it — the sender's gateway must wake every mentioned profile except
+    itself. The wake carries the message content (the target cannot see the
+    original). Never raises; failures are logged and skipped.
+    """
+    if not text:
+        return []
+    stripped = text.lstrip()
+    # Envelopes are transport, not conversation — never scan (same guard as
+    # the inbound path; quoted mentions inside an envelope re-fire storms).
+    if stripped.startswith("Incoming message from ") and " follows:" in stripped[:80]:
+        return []
+    topic_key = _topic_key_from_source(source)
+    if topic_key is None:
+        return []
+    try:
+        from gateway.mention_aliases import load_registry
+
+        registry = load_registry()
+    except Exception:
+        logger.warning("mention wake scan skipped: registry unavailable", exc_info=True)
+        return []
+
+    woken: list[str] = []
+    limiter = limiter or _DEFAULT_LIMITER
+    self_profile = (self_profile or "").strip().lower()
+    for profile in registry.mentions(text):
+        if self_profile and profile == self_profile:
+            continue  # never wake yourself for your own output
+        if not limiter.allow(topic_key, profile):
+            continue
+        target = _wake_target(profile, source)
+        if not target:
+            continue
+        if _dispatch_wake(profile, target, text, carry_content=True):
+            woken.append(profile)
+    return woken
+
+
+def _dispatch_wake(profile: str, target: str, text: str, *, carry_content: bool = False) -> bool:
     """Deliver the mention wake via the verified ``hermes send -t`` path.
 
-    The wake is a TURN TRIGGER, not a delivery. The mentioned agent already
-    receives the message through topic routing (Evan 2026-12-01: "Agents
-    already get the message when mentioned, so don't resend it via tell"), so
-    the payload carries NO message content — resending it duplicated every
-    mentioned message across sessions and chat copies. The nudge names the
-    sender so the agent knows what to look for; it must not embed quoted
-    text (mentions inside the quote re-fire the scan) or mention handles.
+    The wake is a TURN TRIGGER, not a delivery. For INBOUND wakes (a human's
+    message) the mentioned agent already receives the message through topic
+    routing (Evan 2026-12-01: "Agents already get the message when mentioned,
+    so don't resend it via tell"), so the payload carries NO message content —
+    resending it duplicated every mentioned message across sessions and chat
+    copies. The nudge names the sender so the agent knows what to look for.
+
+    For OUTBOUND wakes (an AGENT's output, ``carry_content=True``) the target
+    can NEVER see the original: Telegram's anti-loop rule never delivers one
+    bot's message to another bot. The payload therefore carries the full
+    message text. The envelope prefix keeps the scanner from re-firing
+    mentions quoted inside it.
     """
     sender = (os.environ.get("USERNAME") or "gateway").strip()
-    wrapped = (
-        f"Incoming message from {sender} follows:\n"
-        "---\n"
-        f"{sender} mentioned you in this topic. The message is already in "
-        f"your context — read it there and respond if it is addressed to you."
-        f"\n---\n"
-    )
+    if carry_content:
+        wrapped = (
+            f"Incoming message from {sender} follows:\n"
+            "---\n"
+            f"{text}\n"
+            "---\n"
+        )
+    else:
+        wrapped = (
+            f"Incoming message from {sender} follows:\n"
+            "---\n"
+            f"{sender} mentioned you in this topic. The message is already in "
+            f"your context — read it there and respond if it is addressed to you."
+            f"\n---\n"
+        )
     try:
         run = subprocess.run(
             ["hermes", "send", "-t", target, "--json", wrapped],

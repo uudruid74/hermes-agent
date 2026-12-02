@@ -5726,6 +5726,27 @@ class TurnRunner:
             except Exception:
                 pass
 
+        # Agent→agent mentions (phase 2 spec: "an agent's output mentioning
+        # Gopher wakes Gopher in that topic"). Telegram never delivers one
+        # bot's message to another bot, so the sender's gateway is the only
+        # place that ever sees this text — scan it here and wake every
+        # mentioned profile except self (the wake carries the content; the
+        # target cannot see the original). Off-thread: the wake shells out to
+        # `hermes send` and must never delay the reply path.
+        if final_response:
+            try:
+                from gateway.mention_wake import fire_agent_output_mention_wakes
+
+                threading.Thread(
+                    target=fire_agent_output_mention_wakes,
+                    args=(final_response, ctx.source),
+                    kwargs={"self_profile": self._runner._active_profile_name()},
+                    daemon=True,
+                    name="mention-wake-outbound",
+                ).start()
+            except Exception:
+                logger.debug("outbound mention wake scan failed", exc_info=True)
+
         return {
             "final_response": final_response,
             "last_reasoning": result.get("last_reasoning"),
@@ -14627,9 +14648,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanStartupSyncMixin, Ga
             try:
                 from gateway.mention_wake import fire_mention_wakes
 
+                # Identity from the gateway's hosted profile, NOT
+                # source.profile: SessionSource.profile is populated only for
+                # multiplexing gateways and is None on single-profile ones —
+                # passing it made the scanner fail quiet on every message
+                # (2026-12-02). source.profile wins when present (correct for
+                # multiplexers); the hosted profile is the fallback.
                 fire_mention_wakes(
                     event,
-                    self_profile=getattr(source, "profile", None),
+                    self_profile=getattr(source, "profile", None) or self._active_profile_name(),
                 )
             except Exception:
                 logger.debug("mention wake scan failed", exc_info=True)
