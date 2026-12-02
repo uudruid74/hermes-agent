@@ -931,6 +931,129 @@ def _cmd_list(agent, board: Optional[str] = None,
 # command: remind
 # ---------------------------------------------------------------------------
 
+def _cmd_artifact(
+    agent,
+    op: Optional[str] = None,
+    task_id: Optional[str] = None,
+    path: Optional[str] = None,
+    url: Optional[str] = None,
+    filename: Optional[str] = None,
+    content_type: Optional[str] = None,
+    board: Optional[str] = None,
+) -> str:
+    """Plan artifact — attach a file, fetch from a URL, or list attachments.
+
+    This collapses ``kanban_attach`` / ``kanban_attach_url`` /
+    ``kanban_attachments`` into one plan command:
+
+      op=attach     — read ``path`` (a local file), store its bytes as an
+                      attachment on ``task_id``. Reuses the shared store,
+                      the shared per-task attachments directory, and the
+                      shared 25 MiB cap.
+      op=attach_url — fetch an http(s) URL server-side (SSRF-guarded, same
+                      cap) and store the bytes. ``filename`` defaults to
+                      the URL path's leaf.
+      op=list       — return the task's attachments: filename, content type,
+                      size, uploader, and the on-disk path.
+
+    No new storage is invented: everything goes through the same
+    ``kanban_db.store_attachment_bytes`` write path the dashboard and the
+    kanban tools use.
+    """
+    from hermes_cli import kanban_db as kb
+
+    op = (op or "").strip().lower()
+    if op not in ("attach", "attach_url", "list"):
+        return "ERROR: 'artifact' requires op=attach|attach_url|list"
+
+    tid = (task_id or "").strip()
+    if not tid:
+        tid = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    if not tid:
+        return "ERROR: task_id is required for artifact ops"
+
+    uploaded_by = getattr(agent, "agent_name", None) or "agent"
+
+    try:
+        conn = _get_kanban_db(board=board)
+        try:
+            task = kb.get_task(conn, tid)
+            if task is None:
+                return f"ERROR: task {tid} not found"
+            eff_board = board or getattr(task, "board", None) or "default"
+
+            if op == "list":
+                atts = kb.list_attachments(conn, tid)
+                if not atts:
+                    return "No attachments on this task."
+                return "\n".join(
+                    f"{a.id}: {a.filename} ({a.content_type or 'application/octet-stream'}, "
+                    f"{a.size} B) uploaded_by={a.uploaded_by} path={a.stored_path}"
+                    for a in atts
+                )
+
+            if op == "attach":
+                p = (path or "").strip()
+                if not p:
+                    return "ERROR: 'attach' requires path"
+                from pathlib import Path as _Path
+
+                src = _Path(p).expanduser()
+                if not src.is_file():
+                    return f"ERROR: file not found: {src}"
+                if src.stat().st_size > kb.KANBAN_ATTACHMENT_MAX_BYTES:
+                    return (
+                        "ERROR: attachment exceeds "
+                        f"{kb.KANBAN_ATTACHMENT_MAX_BYTES // (1024 * 1024)} MB limit"
+                    )
+                data = src.read_bytes()
+                name = (filename or "").strip() or src.name
+                att_id = kb.store_attachment_bytes(
+                    conn,
+                    tid,
+                    name,
+                    data,
+                    content_type=content_type,
+                    uploaded_by=uploaded_by,
+                    board=eff_board,
+                )
+                return f"Attached {name} ({len(data)} B) as attachment {att_id}."
+
+            # op == "attach_url"
+            u = (url or "").strip()
+            if not u:
+                return "ERROR: 'attach_url' requires url"
+            from tools.kanban_tools import _download_url_with_cap
+
+            data, fetched_ct = _download_url_with_cap(
+                u, kb.KANBAN_ATTACHMENT_MAX_BYTES
+            )
+            name = (filename or "").strip()
+            if not name:
+                from urllib.parse import unquote, urlparse
+
+                leaf = unquote(urlparse(u).path.rsplit("/", 1)[-1]).strip()
+                name = leaf or "download"
+            att_id = kb.store_attachment_bytes(
+                conn,
+                tid,
+                name,
+                data,
+                content_type=content_type or fetched_ct,
+                uploaded_by=uploaded_by,
+                board=eff_board,
+            )
+            return f"Attached {name} ({len(data)} B) as attachment {att_id}."
+        finally:
+            conn.close()
+    except kb.AttachmentTooLarge as e:
+        return f"ERROR: artifact: {e}"
+    except ValueError as e:
+        return f"ERROR: artifact: {e}"
+    except Exception as e:
+        return f"ERROR: artifact: {e}"
+
+
 def _cmd_remind(agent, task_id: Optional[str] = None) -> str:
     """Show full plan with current step."""
     if not task_id:
@@ -1509,6 +1632,11 @@ def plan(
     status: Optional[str] = None,
     creator: Optional[str] = None,
     limit: Optional[int] = None,
+    op: Optional[str] = None,
+    path: Optional[str] = None,
+    url: Optional[str] = None,
+    filename: Optional[str] = None,
+    content_type: Optional[str] = None,
 ) -> str:
     """Mandatory Action Protocol — multistep plan management.
 
@@ -1523,6 +1651,9 @@ def plan(
       continue      — resume a task in the caller's current session
       dispatch      — create + dispatch a kanban task
       list          — compact plan/task listing (replaces kanban_list)
+      artifact      — attach a file / fetch from URL / list attachments
+                       (op=attach|attach_url|list; collapses kanban_attach,
+                       kanban_attach_url, kanban_attachments)
       remind        — show current plan with step marker
       fail          — mark task as failed
       test-complete — archive a test/investigation outcome without penalty
@@ -1622,6 +1753,18 @@ def plan(
             limit=limit or 20,
         )
 
+    elif command == "artifact":
+        return _cmd_artifact(
+            agent,
+            op=op,
+            task_id=task_id,
+            path=path,
+            url=url,
+            filename=filename,
+            content_type=content_type,
+            board=board,
+        )
+
     elif command == "remind":
         return _cmd_remind(agent, task_id)
 
@@ -1645,7 +1788,7 @@ def plan(
         return _kick_after(_cmd_archive_adapter(agent, task_id))
 
     else:
-        return f"ERROR: Unknown plan command '{command}'. Valid: new, import, export, advance, review, repeat, handoff, continue, dispatch, list, remind, fail, test-complete, approve, block, archive, cron"
+        return f"ERROR: Unknown plan command '{command}'. Valid: new, import, export, advance, review, repeat, handoff, continue, dispatch, list, artifact, remind, fail, test-complete, approve, block, archive, cron"
 
 
 # --- Schema ---
@@ -1662,6 +1805,7 @@ PLAN_SCHEMA = {
         "repeat (re-open a step as a corrective child plan), "
         "handoff (record in-progress work), continue (resume a task in this session), "
         "dispatch (create kanban task), list (compact plan/task listing), "
+        "artifact (attach file / fetch URL / list attachments), "
         "remind (show current plan), "
         "fail (mark task failed), test-complete (neutral test outcome), approve (unblock plan task), block (emergency block), "
         "archive (block + archive), cron (schedule a recurring plan). "
@@ -1674,8 +1818,8 @@ PLAN_SCHEMA = {
         "properties": {
             "command": {
                 "type": "string",
-                "description": "Command: new, import, export, advance, review, repeat, handoff, continue, dispatch, list, remind, fail, test-complete, approve, block, archive, or cron",
-                "enum": ["new", "import", "export", "advance", "review", "repeat", "handoff", "continue", "dispatch", "list", "remind", "fail", "test-complete", "approve", "block", "archive", "cron"],
+                "description": "Command: new, import, export, advance, review, repeat, handoff, continue, dispatch, list, artifact, remind, fail, test-complete, approve, block, archive, or cron",
+                "enum": ["new", "import", "export", "advance", "review", "repeat", "handoff", "continue", "dispatch", "list", "artifact", "remind", "fail", "test-complete", "approve", "block", "archive", "cron"],
             },
             "title": {
                 "type": "string",
@@ -1747,6 +1891,27 @@ PLAN_SCHEMA = {
                 "type": "integer",
                 "description": "Max rows for 'list' (default 20, cap 100). Truncation is reported in the output.",
             },
+            "op": {
+                "type": "string",
+                "description": "Artifact op for 'artifact': attach (store a local file's bytes), attach_url (fetch http(s) URL server-side), or list (show the task's attachments).",
+                "enum": ["attach", "attach_url", "list"],
+            },
+            "path": {
+                "type": "string",
+                "description": "Local file path for 'artifact op=attach'.",
+            },
+            "url": {
+                "type": "string",
+                "description": "http(s) URL for 'artifact op=attach_url' (SSRF-guarded, 25 MB cap).",
+            },
+            "filename": {
+                "type": "string",
+                "description": "Attachment filename override for attach/attach_url (defaults to the local basename or the URL leaf).",
+            },
+            "content_type": {
+                "type": "string",
+                "description": "Optional MIME type override for attach/attach_url.",
+            },
             "board": {
                 "type": "string",
                 "description": "Kanban board name (optional, defaults to current board). Use for 'new' to route task to a specific board.",
@@ -1815,6 +1980,11 @@ registry.register(
         status=args.get("status"),
         creator=args.get("creator"),
         limit=args.get("limit"),
+        op=args.get("op"),
+        path=args.get("path"),
+        url=args.get("url"),
+        filename=args.get("filename"),
+        content_type=args.get("content_type"),
     ),
     emoji="📋",
 )
