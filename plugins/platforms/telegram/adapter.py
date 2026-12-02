@@ -8376,7 +8376,12 @@ class TelegramAdapter(BasePlatformAdapter):
         if not text or not bot_username:
             return text
         username = re.escape(bot_username)
-        cleaned = re.sub(rf"(?i)@{username}\b[,:\-]*\s*", "", text).strip()
+        # Strip the bot handle but NOT the separator space. Telegram appends
+        # the handle to group commands (/model@bot longcat-2.5); eating the
+        # space after it glues the command to its args (/modellongcat-2.5),
+        # which breaks any /cmd <arg> in a group. The trailing .strip() already
+        # trims surrounding whitespace, so \s* here is both redundant and harmful.
+        cleaned = re.sub(rf"(?i)@{username}\b[,:\-]*", "", text).strip()
         return cleaned or text
 
     def _should_observe_unmentioned_group_message(self, message: Message) -> bool:
