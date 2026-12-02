@@ -1420,18 +1420,50 @@ def _resolve_worker_session(task: Any) -> Optional[tuple[Path, str]]:
     return (profile_home, session_id) if session_id else None
 
 
-def _wake_task_worker_session(task: Any, payload: str, status: str) -> bool:
+def _strip_lane_suffix(session_id: str) -> str:
+    """Strip a ``:sub-lane`` suffix from a session id (e.g.
+    ``20261130_031553_249a6e73:bg-review`` → ``20261130_031553_249a6e73``).
+
+    Executor lanes fork a parent session id with a ``:lane`` suffix
+    (t_13a75d38). Identity comparisons against real session rows must use
+    the base id — the parent session is the authoritative row.
+    """
+    if not session_id:
+        return ""
+    base = session_id.strip()
+    while ":" in base:
+        base = base.rsplit(":", 1)[0]
+    return base
+
+
+def _wake_task_worker_session(task: Any, payload: str, status: str) -> Optional[str]:
     """Wake the task's live worker session (``cli:<session_id>``) if any.
 
-    Returns True when the worker wake replaced the chat-DM wake. A wake aimed
-    at the acting session itself would be a self-echo (t_0bae723b) and falls
-    back to the configured notification routing instead.
+    Returns the worker session id when the wake was GENUINELY delivered (a
+    notice was queued AND the CLI wake signal was sent) — truthy, and usable
+    for target-identity dedupe. Returns ``None`` when:
+
+    - there is no live bound worker session,
+    - the notice would land in the acting session itself (self-echo,
+      t_0bae723b), or
+    - the notice was queued but no signal could be delivered (a queued-but-
+      unsignalled notice is NOT a wake — it just sits in the queue and must
+      never suppress the creator/dispatcher wake).
     """
     worker = _resolve_worker_session(task)
     if worker is None:
-        return False
+        return None
     profile_home, session_id = worker
     actor_session = _acting_session_identity()["HERMES_SESSION_ID"].strip()
+    if not actor_session:
+        # ContextVar UNSET (bg lane / dispatcher tick): the session
+        # authoring this action cannot be read from ContextVars. Fall back
+        # to the task's own session binding — if the bound worker session IS
+        # the task's originating session, queueing a notice there is a
+        # self-echo regardless of the unreadable ContextVar.
+        actor_session = _strip_lane_suffix(
+            str(getattr(task, "session_id", "") or "").strip()
+        )
     if actor_session and actor_session == session_id:
         logger.info(
             "kanban notify task=%s status=%s target=cli:%s suppressed "
@@ -1440,7 +1472,7 @@ def _wake_task_worker_session(task: Any, payload: str, status: str) -> bool:
             status,
             session_id,
         )
-        return False
+        return None
     from hermes_state import SessionDB
 
     session_db = SessionDB(db_path=profile_home / "state.db")
@@ -1461,7 +1493,37 @@ def _wake_task_worker_session(task: Any, payload: str, status: str) -> bool:
         "queued" if queued else "session-not-found",
         woken,
     )
-    return bool(queued)
+    # A queued-but-unsignalled notice is not a wake (bug 2026-12-02): it
+    # returns None so the caller continues to the creator/dispatcher wake.
+    return session_id if woken else None
+
+
+def _worker_wake_covers_creator(
+    origin: Optional[dict],
+    task: Any,
+    worker_session_id: str,
+) -> bool:
+    """True when the creator/dispatcher wake target IS the worker session that
+    was just woken — the same session would receive both wakes, so the bridge
+    wake would double-fire the same event.
+
+    Dedupe by REAL target identity (bug 2026-12-02): distinct creator ≠
+    worker must always get its wake. Only an origin that resolves to the very
+    session woken above suppresses the bridge wake.
+    """
+    base = _strip_lane_suffix(worker_session_id)
+    if not base:
+        return False
+    # Session-origin task: origin.chat_id IS the creator's session id.
+    if origin is not None and str(origin.get("platform") or "").lower() == "session":
+        ochat = str(origin.get("chat_id") or "").strip()
+        if ochat and _strip_lane_suffix(ochat) == base:
+            return True
+    # The task's session_id binding stamps the originating session.
+    tses = str(getattr(task, "session_id", "") or "").strip()
+    if tses and _strip_lane_suffix(tses) == base:
+        return True
+    return False
 
 
 def _send_kanban_wake(
@@ -2221,10 +2283,12 @@ def _deliver_kanban_notification(
                 )
 
     try:
-        if worker_woken:
-            # The LLM wake is already bound to the worker's real session
-            # (cli:<session_id>) above; the chat-DM bridge wake would
-            # double-fire the same event into the origin chat.
+        if worker_woken and _worker_wake_covers_creator(origin, task, worker_woken):
+            # The worker wake delivered into the very session the creator
+            # wake would target — the bridge inject would double-fire the
+            # same event into the same session. Dedupe by real target
+            # identity only; a distinct creator (≠ worker) always gets its
+            # wake below (bug 2026-12-02).
             return
         if _wake_targets_acting_session(origin, platform, chat_id, thread_id, task):
             # The wake would inject a synthetic user message into the very

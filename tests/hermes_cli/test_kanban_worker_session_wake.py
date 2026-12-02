@@ -51,15 +51,16 @@ def _drain(home, session_id):
     return notices
 
 
-def test_worker_wake_targets_bound_session(worker_home):
+def test_worker_wake_targets_bound_session(worker_home, monkeypatch):
     _bind_session(worker_home, "worker-sess-1", "t_task")
+    monkeypatch.setattr(kanban, "_signal_cli_wake", lambda _db, _sid: True)
     task = SimpleNamespace(id="t_task", assignee="neo")
 
     woken = kanban._wake_task_worker_session(
         task, json.dumps({"source": "kanban", "task_id": "t_task"}), "commented"
     )
 
-    assert woken is True
+    assert woken == "worker-sess-1"
     notices = _drain(worker_home, "worker-sess-1")
     assert len(notices) == 1
     assert "t_task" in notices[0]["text"]
@@ -67,7 +68,7 @@ def test_worker_wake_targets_bound_session(worker_home):
 
 def test_worker_wake_without_binding_falls_back(worker_home):
     task = SimpleNamespace(id="t_task", assignee="neo")
-    assert kanban._wake_task_worker_session(task, "{}", "commented") is False
+    assert kanban._wake_task_worker_session(task, "{}", "commented") is None
 
 
 def test_worker_wake_suppresses_self_echo(worker_home, monkeypatch):
@@ -77,14 +78,44 @@ def test_worker_wake_suppresses_self_echo(worker_home, monkeypatch):
     )
     task = SimpleNamespace(id="t_task", assignee="neo")
 
-    assert kanban._wake_task_worker_session(task, "{}", "commented") is False
+    assert kanban._wake_task_worker_session(task, "{}", "commented") is None
     assert _drain(worker_home, "worker-sess-1") == []
 
 
-def test_notify_wakes_worker_session_and_skips_chat_bridge_wake(
+def test_worker_wake_queued_but_unsignalled_is_not_a_wake(worker_home, monkeypatch):
+    """Acceptance (bug 2026-12-02): queued=True + woken=False is NOT a wake —
+    the function must return None so the caller continues to the creator wake."""
+    _bind_session(worker_home, "worker-sess-1", "t_task")
+    monkeypatch.setattr(kanban, "_signal_cli_wake", lambda _db, _sid: False)
+    task = SimpleNamespace(id="t_task", assignee="neo")
+
+    assert kanban._wake_task_worker_session(task, "{}", "done") is None
+
+
+def test_worker_wake_never_queued_into_acting_session_bg_lane(
     worker_home, monkeypatch
 ):
+    """Acceptance: ContextVar UNSET (bg lane) + the task's session binding (with
+    a :sub-lane suffix) points at the worker session -> self-echo suppressed,
+    nothing queued, no wake."""
     _bind_session(worker_home, "worker-sess-1", "t_task")
+    monkeypatch.setattr(kanban, "_acting_session_identity", lambda: _identity(""))
+    task = SimpleNamespace(
+        id="t_task", assignee="neo", session_id="worker-sess-1:bg-review"
+    )
+
+    assert kanban._wake_task_worker_session(task, "{}", "done") is None
+    assert _drain(worker_home, "worker-sess-1") == []
+
+
+def test_notify_live_worker_session_distinct_creator_still_wakes_creator(
+    worker_home, monkeypatch
+):
+    """Acceptance: completion where a live unended worker session is bound AND
+    the creator is a different identity -> creator bridge wake FIRES (asserted
+    via the real notify path's adapter/result, not a mock returning True)."""
+    _bind_session(worker_home, "worker-sess-1", "t_task")
+    monkeypatch.setattr(kanban, "_signal_cli_wake", lambda _db, _sid: True)
     task = SimpleNamespace(
         id="t_task",
         assignee="neo",
@@ -108,12 +139,71 @@ def test_notify_wakes_worker_session_and_skips_chat_bridge_wake(
     monkeypatch.setattr(kanban.kb, "get_task", lambda _c, _tid: task)
     monkeypatch.setattr(kanban, "_load_user_profile_env", lambda env, profile: None)
 
-    human_calls = []
     wake_calls = []
     monkeypatch.setattr(
         kanban,
         "_send_kanban_human_notification",
-        lambda **kw: human_calls.append(kw) or ("adapter", {"success": True}),
+        lambda **kw: ("adapter", {"success": True}),
+    )
+
+    def _wake(**kw):
+        wake_calls.append(kw)
+        return "mcp_bridge:/tmp/x.sock", {"success": True, "status": "delivered"}
+
+    monkeypatch.setattr(kanban, "_send_kanban_wake", _wake)
+
+    kanban._notify_kanban_status_change(
+        "t_task", "done", summary="shipped", title="Demo task", assignee="neo"
+    )
+
+    assert len(wake_calls) == 1, "distinct creator must always get its wake"
+    assert wake_calls[0]["chat_id"] == "8900123006"
+    assert wake_calls[0]["chat_type"] == "dm"
+
+
+def test_notify_worker_session_is_creator_skips_chat_bridge_wake(
+    worker_home, monkeypatch
+):
+    """Dedupe by real target identity: when the woken worker session IS the
+    creator's session (task.session_id binds the same session), the bridge wake
+    would double-fire into the same session and is skipped. This is the ONLY
+    suppression case."""
+    _bind_session(worker_home, "worker-sess-1", "t_task")
+    monkeypatch.setattr(kanban, "_signal_cli_wake", lambda _db, _sid: True)
+    task = SimpleNamespace(
+        id="t_task",
+        assignee="neo",
+        created_by="neo",
+        session_id="worker-sess-1",
+        title="Demo task",
+    )
+    conn = SimpleNamespace(close=lambda: None)
+    monkeypatch.setattr(kanban.kb, "connect", lambda: conn)
+    monkeypatch.setattr(
+        kanban.kb,
+        "get_origin_routing",
+        lambda _c, _tid: {
+            "platform": "telegram",
+            "chat_id": "8900123006",
+            "thread_id": "",
+            "chat_type": "dm",
+            "profile": "neo",
+        },
+    )
+    monkeypatch.setattr(kanban.kb, "get_task", lambda _c, _tid: task)
+    monkeypatch.setattr(kanban, "_load_user_profile_env", lambda env, profile: None)
+    # Actor is a DIFFERENT session — the worker wake genuinely succeeds; only
+    # the target-identity dedupe (creator session == worker session) may skip
+    # the bridge wake.
+    monkeypatch.setattr(
+        kanban, "_acting_session_identity", lambda: _identity("actor-sess")
+    )
+
+    wake_calls = []
+    monkeypatch.setattr(
+        kanban,
+        "_send_kanban_human_notification",
+        lambda **kw: ("adapter", {"success": True}),
     )
     monkeypatch.setattr(
         kanban,
@@ -125,9 +215,7 @@ def test_notify_wakes_worker_session_and_skips_chat_bridge_wake(
         "t_task", "done", summary="shipped", title="Demo task", assignee="neo"
     )
 
-    # Human chat visibility still fires; the LLM wake is the worker session.
-    assert len(human_calls) == 1
-    assert wake_calls == []
+    assert wake_calls == [], "same-session creator: bridge wake must be skipped"
     notices = _drain(worker_home, "worker-sess-1")
     assert len(notices) == 1
     assert "t_task" in notices[0]["text"]

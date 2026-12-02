@@ -158,6 +158,7 @@ def test_dispatch_wake_injects_session_env_and_true_sender(monkeypatch):
     import subprocess as sp
 
     from gateway.mention_wake import _dispatch_wake
+    from gateway.session_context import clear_session_vars, set_session_vars
 
     captured = {}
 
@@ -171,15 +172,24 @@ def test_dispatch_wake_injects_session_env_and_true_sender(monkeypatch):
         )
 
     monkeypatch.setattr(sp, "run", fake_run)
-    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
-    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "-1004406953125")
-    monkeypatch.setenv("HERMES_SESSION_THREAD_ID", "6")
     monkeypatch.setenv("USERNAME", "wintermute")
-
-    ok = _dispatch_wake(
-        "neo", "neo:telegram:-1004406953125:6",
-        "ping @neodaxbot", carry_content=True,
+    # Bind the gateway session ContextVars the way a live turn does — this is
+    # the authoritative bridge _inject_session_context_env reads (os.environ
+    # is untrusted once the session-context machinery is engaged).
+    tokens = set_session_vars(
+        platform="telegram",
+        chat_id="-1004406953125",
+        thread_id="6",
+        session_id="sess-1",
+        user_name="wintermute",
     )
+    try:
+        ok = _dispatch_wake(
+            "neo", "neo:telegram:-1004406953125:6",
+            "ping @neodaxbot", carry_content=True,
+        )
+    finally:
+        clear_session_vars(tokens)
     assert ok is True
     assert captured["cmd"][:3] == ["hermes", "send", "-t"]
     env = captured["env"]
@@ -197,6 +207,7 @@ def test_dispatch_wake_sender_falls_back_to_username(monkeypatch):
     import subprocess as sp
 
     from gateway.mention_wake import _dispatch_wake
+    from gateway.session_context import clear_session_vars, set_session_vars
 
     captured = {}
 
@@ -209,15 +220,21 @@ def test_dispatch_wake_sender_falls_back_to_username(monkeypatch):
         )
 
     monkeypatch.setattr(sp, "run", fake_run)
-    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
-    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "-1004406953125")
-    monkeypatch.setenv("HERMES_SESSION_THREAD_ID", "6")
     monkeypatch.delenv("HERMES_SESSION_USER_NAME", raising=False)
     monkeypatch.setenv("USERNAME", "zephyr")
-
-    ok = _dispatch_wake(
-        "neo", "neo:telegram:-1004406953125:6",
-        "ping @neodaxbot", carry_content=True,
+    tokens = set_session_vars(
+        platform="telegram",
+        chat_id="-1004406953125",
+        thread_id="6",
+        session_id="sess-1",
+        user_name="",
     )
+    try:
+        ok = _dispatch_wake(
+            "neo", "neo:telegram:-1004406953125:6",
+            "ping @neodaxbot", carry_content=True,
+        )
+    finally:
+        clear_session_vars(tokens)
     assert ok is True
     assert captured["env"].get("HERMES_SEND_MIRROR_SOURCE") == "zephyr"

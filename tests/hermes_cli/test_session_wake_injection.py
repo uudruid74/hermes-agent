@@ -227,7 +227,7 @@ def test_kanban_worker_wake_signals_registered_process(tmp_path, monkeypatch):
 
     woken = kanban._wake_task_worker_session(task, "{}", "commented")
 
-    assert woken is True
+    assert woken == "worker-sess-1"
     assert killed == [(4242, signal.SIGUSR1)]
 
 
