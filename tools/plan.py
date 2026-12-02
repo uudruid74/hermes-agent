@@ -1766,8 +1766,8 @@ def plan(
     command = (command or "").strip().lower()
 
     if command == "new":
-        if not title or not goal or not steps:
-            return "ERROR: 'new' requires title, goal, and steps[]"
+        if not title or not goal:
+            return "ERROR: 'new' requires title and goal"
         return _cmd_new(
             agent, title, goal, steps, temp, board, kind, debug_plan_id,
             pre_approved, parent_task_id, assignee,
@@ -1948,7 +1948,7 @@ PLAN_SCHEMA = {
             "steps": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Ordered step list. Always pass it for 'new'; for 'dispatch' you may omit it and the task is created claimable without pre-approved steps. Do NOT number the steps — no 'Step 1:', '1.' prefixes. The tool numbers and tracks steps itself; caller-supplied numbers are redundant variance that drifts from the tool's real position. Write each step as a self-contained instruction. For 'repeat': the corrective child plan's steps — `repeat` without steps only tells you what to fix, it does not re-open the step.",
+                "description": "Ordered step list. Optional for 'new': omit it and the auxiliary planner generates steps plus per-step expansions from title+goal, with the same hard limits as hand-authored steps (128-byte titles, 2K expansions, 12 steps max). Pass steps to keep the hand-authored path — no 'Step 1:', '1.' prefixes; the tool numbers and tracks steps itself. For 'dispatch' you may omit it and the task is created claimable without pre-approved steps. For 'repeat': the corrective child plan's steps — `repeat` without steps only tells you what to fix, it does not re-open the step.",
             },
             "temp": {
                 "type": "string",
