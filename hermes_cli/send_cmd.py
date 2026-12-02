@@ -648,7 +648,16 @@ def _load_hermes_env() -> None:
     if telegram_id:
         os.environ.setdefault("HERMES_SESSION_TELEGRAM_ID", telegram_id)
         os.environ.setdefault("HERMES_SESSION_USER_ID", telegram_id)
-        os.environ.setdefault("HERMES_SESSION_USER_NAME", "CLI User")
+        # Identity for a wake with no live session (gateway mention-wake
+        # subprocess, cron, kanban hook). "CLI User" was a fabricated identity:
+        # the wake's own envelope names the real sender, and send_cmd's
+        # -t re-envelope stamped "Incoming message from CLI User" over it
+        # (Evan 2026-12-02: "There is no CLI user"). Prefer the hosting
+        # agent's name; fall back to the id so the auth gate still has a value.
+        os.environ.setdefault(
+            "HERMES_SESSION_USER_NAME",
+            (os.environ.get("HERMES_AGENT_NAME") or "").strip() or telegram_id,
+        )
 
 
 def cmd_send(args: argparse.Namespace) -> None:
