@@ -161,7 +161,9 @@ def fire_mention_wakes(
         if not target:
             continue
         try:
-            if _dispatch_wake(profile, target, text):
+            if _dispatch_wake(
+                profile, target, text, sender_name=_sender_name(event)
+            ):
                 woken.append(profile)
         except Exception:
             # The wake is best-effort: a failure must never break message
@@ -223,7 +225,41 @@ def fire_agent_output_mention_wakes(
     return woken
 
 
-def _dispatch_wake(profile: str, target: str, text: str, *, carry_content: bool = False) -> bool:
+def _reply_directive(text: str, sender: str) -> str:
+    """Instruction telling a woken agent to reply by mentioning the sender.
+
+    The wire handle is preferred (``@wintermutedaxbot``) because that is what
+    the target must type; the internal profile name is the fallback. Returns
+    "" when no handle is known, so the payload never names a wrong target.
+    """
+    handle = None
+    try:
+        from gateway.mention_aliases import load_registry
+
+        handle = load_registry().handle_for(sender)
+    except Exception:
+        handle = None
+    who = f"@{handle}" if handle else sender
+    return (
+        f"Reply by mentioning {who} in your response, so the sender receives "
+        f"your answer in the same topic."
+    )
+
+
+def _sender_name(event) -> Optional[str]:
+    """Display name of the human sender, for the inbound nudge text."""
+    src = getattr(event, "source", None)
+    return (getattr(src, "user_name", None) or "").strip() or None
+
+
+def _dispatch_wake(
+    profile: str,
+    target: str,
+    text: str,
+    *,
+    carry_content: bool = False,
+    sender_name: Optional[str] = None,
+) -> bool:
     """Deliver the mention wake via the verified ``hermes send -t`` path.
 
     The wake is a TURN TRIGGER, not a delivery. For INBOUND wakes (a human's
@@ -240,20 +276,36 @@ def _dispatch_wake(profile: str, target: str, text: str, *, carry_content: bool 
     mentions quoted inside it.
     """
     sender = (os.environ.get("USERNAME") or "gateway").strip()
+    # Reply directive for the OUTBOUND (bot→bot) wake: the target can never
+    # see the original topic message, so without an explicit instruction it
+    # answers in its own session and the sender never learns the result
+    # (Evan 2026-12-02: "the mention should explicitly say that the reply
+    # must include a mention of the calling agent"). Wire handle, not the
+    # internal profile name, because the target replies with a mention.
+    reply = _reply_directive(text, sender)
     if carry_content:
         wrapped = (
             f"Incoming message from {sender} follows:\n"
             "---\n"
             f"{text}\n"
             "---\n"
+            f"{reply}"
         )
     else:
+        # Inbound wake (a HUMAN's mention): a turn trigger, not a delivery.
+        # The agent already sees the message in the topic, so the payload
+        # carries NO message content and NO mention handles (a quoted handle
+        # re-fires the scan). It must name the HUMAN sender, never the agent
+        # itself — the old text said "{self} mentioned you", which for a
+        # self-mention read "wintermute mentioned you" ABOUT wintermute
+        # (Evan 2026-12-02: "Telling you that you mentioned yourself").
+        sender = (
+            (sender_name or "").strip()
+            or (os.environ.get("USERNAME") or "gateway").strip()
+        )
         wrapped = (
-            f"Incoming message from {sender} follows:\n"
-            "---\n"
             f"{sender} mentioned you in this topic. The message is already in "
             f"your context — read it there and respond if it is addressed to you."
-            f"\n---\n"
         )
     try:
         run = subprocess.run(
