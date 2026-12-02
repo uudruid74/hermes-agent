@@ -1446,8 +1446,35 @@ def _store_task_origin(
     try:
         from hermes_cli import kanban_db as _kb
 
+        # AUTHORITATIVE CHAT COORDINATES (t_13a75d38): resolve from the
+        # sessions table via the origin session id — never the env mirror,
+        # which is deliberately untrusted after session engagement (a
+        # bg-review executor lane carries the parent session id but none of
+        # the chat env vars). The session row is the source of truth;
+        # os.environ is only a fallback for hosts with no session row
+        # (headless CLI/cron).
         platform = os.environ.get("HERMES_SESSION_PLATFORM", "").strip()
         chat_id = os.environ.get("HERMES_SESSION_CHAT_ID", "").strip()
+        if origin_session_id:
+            try:
+                from hermes_cli.kanban import _resolve_session_chat
+                resolved = _resolve_session_chat(
+                    (os.environ.get("USERNAME") or "").strip() or None,
+                    origin_session_id,
+                )
+            except Exception:
+                resolved = None
+            if resolved:
+                _kb.store_origin_routing(
+                    conn, task_id=task_id,
+                    platform=resolved[0], chat_id=resolved[1],
+                    thread_id=resolved[3],
+                    chat_type=resolved[2],
+                    profile=(os.environ.get("USERNAME") or "").strip(),
+                    allow_non_session=True,
+                    overwrite=True,
+                )
+                return
         if platform and chat_id:
             # Coordinate-anchored origin: the wake lands in the chat/topic
             # where the task was created. allow_non_session=True — these

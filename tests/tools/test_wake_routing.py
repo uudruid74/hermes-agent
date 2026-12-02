@@ -242,8 +242,15 @@ def test_self_wake_guard_falls_back_to_home(tmp_path, monkeypatch):
         conn, tid, platform="session", chat_id=LIVE_SESSION, profile="gopher",
         overwrite=True,
     )
-    monkeypatch.setenv("HERMES_SESSION_ID", LIVE_SESSION)
-    assert kb.wake_target_for(conn, tid, "gopher") == "gopher"
+    # Bind the ACTING session via the session ContextVar (scoped), not the
+    # os.environ mirror: once any earlier test in the process engages the
+    # session-context latch, the env fallback is deliberately untrusted
+    # (monotonic engagement, stale-env leak guard) — the ContextVar is
+    # authoritative in both engagement states. (t_13a75d38 test hygiene)
+    from gateway.session_context import scoped_current_session_id
+
+    with scoped_current_session_id(LIVE_SESSION):
+        assert kb.wake_target_for(conn, tid, "gopher") == "gopher"
 
 
 # ---------------------------------------------------------------------------

@@ -144,6 +144,10 @@ def test_cli_implicit_origin_prefers_chat_coordinates(monkeypatch):
         "store_origin_routing",
         lambda _conn, _task_id, **kwargs: captured.update(kwargs),
     )
+    # No session row exists for this id in the test env → resolution falls
+    # through to the env mirror (the fallback path), which is what this
+    # test pins.
+    monkeypatch.setattr(kanban, "_resolve_session_chat", lambda *_a, **_k: None)
 
     kanban._store_cli_implicit_origin(object(), "t_test")
 
@@ -152,6 +156,39 @@ def test_cli_implicit_origin_prefers_chat_coordinates(monkeypatch):
         "chat_id": "8900123006",
         "thread_id": "",
         "chat_type": "",
+        "profile": "neo",
+        "allow_non_session": True,
+        "overwrite": False,
+    }
+
+
+def test_cli_implicit_origin_resolves_sessions_table_when_env_blind(monkeypatch):
+    """t_13a75d38 FINDING 1 (CLI lane): with no chat env vars, the origin
+    session id is resolved AUTHORITATIVELY from the sessions table (with
+    ``:bg-review`` sub-lane suffix stripping) — never the session pointer."""
+    captured = {}
+    monkeypatch.setenv("USERNAME", "neo")
+    monkeypatch.delenv("HERMES_SESSION_PLATFORM", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_CHAT_ID", raising=False)
+    monkeypatch.setenv("HERMES_SESSION_ID", "20261130_031553_249a6e73:bg-review")
+    monkeypatch.setattr(
+        kanban.kb,
+        "store_origin_routing",
+        lambda _conn, _task_id, **kwargs: captured.update(kwargs),
+    )
+    monkeypatch.setattr(
+        kanban,
+        "_resolve_session_chat",
+        lambda *_a, **_k: ("telegram", "-1004406953125", "group", "6"),
+    )
+
+    kanban._store_cli_implicit_origin(object(), "t_test")
+
+    assert captured == {
+        "platform": "telegram",
+        "chat_id": "-1004406953125",
+        "thread_id": "6",
+        "chat_type": "group",
         "profile": "neo",
         "allow_non_session": True,
         "overwrite": False,

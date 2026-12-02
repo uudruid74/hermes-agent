@@ -105,6 +105,36 @@ def test_dependency_then_parent_done_promotes(kanban_home: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_initial_blocked_holds_through_recompute(kanban_home: Path) -> None:
+    """t_13a75d38 FINDING 2: a task created with ``initial_status='blocked'``
+    is an R3-gate approval task — it must stay blocked (approval kind) until
+    an explicit unblock. ``recompute_ready`` must never auto-promote it."""
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="gate", assignee="worker",
+                             initial_status="blocked")
+        task = kb.get_task(conn, tid)
+        assert task.status == "blocked", "must be created blocked"
+        assert task.block_kind == "approval", "R3 gate must carry approval kind"
+
+        # A dispatcher tick must not promote it.
+        kb.recompute_ready(conn)
+        assert kb.get_task(conn, tid).status == "blocked"
+
+        # Explicit unblock IS the release.
+        assert kb.unblock_task(conn, tid)
+        assert kb.get_task(conn, tid).status == "ready"
+
+
+def test_initial_blocked_not_claimable(kanban_home: Path) -> None:
+    """A created-blocked task cannot be claimed by the dispatcher — only
+    an explicit unblock makes it claimable."""
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="gate2", assignee="worker",
+                             initial_status="blocked")
+        assert kb.claim_task(conn, tid, claimer="worker") is None
+        assert kb.get_task(conn, tid).status == "blocked"
+
+
 # ---------------------------------------------------------------------------
 # Validation + back-compat
 # ---------------------------------------------------------------------------

@@ -3571,8 +3571,9 @@ def create_task(
                         max_runtime_seconds,
                         skills, max_retries, model_override, provider_override,
                         reasoning_effort,
-                        goal_mode, goal_max_turns, session_id, board
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        goal_mode, goal_max_turns, session_id, board,
+                        block_kind
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id,
@@ -3599,6 +3600,12 @@ def create_task(
                         int(goal_max_turns) if goal_max_turns is not None else None,
                         session_id,
                         board,
+                        # R3 gate (t_13a75d38): a task created blocked is an
+                        # approval-gated task — it must stay blocked until an
+                        # explicit unblock. block_kind="approval" is excluded
+                        # from recompute_ready auto-promotion and from the
+                        # claim path; unblock_task is the only exit.
+                        "approval" if task_status == "blocked" else None,
                     ),
                 )
                 for pid in parents:

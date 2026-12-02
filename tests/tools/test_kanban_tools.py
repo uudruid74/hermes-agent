@@ -949,6 +949,97 @@ def test_store_task_origin_swallows_store_failure(monkeypatch, worker_env):
     assert d["ok"] is True, d
 
 
+def _seed_session_row(profile_name, session_id, *, platform="telegram",
+                      chat_id="-1004406953125", chat_type="group",
+                      thread_id="6"):
+    """Create a sessions row in the profile's state.db so _resolve_session_chat
+    can resolve chat coordinates from it (t_13a75d38 env-blind lane). Uses the
+    real SessionDB API so the row matches the production schema exactly."""
+    from hermes_cli.profiles import get_profile_dir
+    from hermes_state import SessionDB
+
+    profile_home = get_profile_dir(profile_name)
+    profile_home.mkdir(parents=True, exist_ok=True)
+    db_path = profile_home / "state.db"
+    sdb = SessionDB(db_path=db_path)
+    try:
+        sdb.create_session(session_id, "telegram")
+        sdb.record_gateway_session_peer(
+            session_id,
+            source=platform,
+            session_key=(
+                f"agent:main:{platform}:{chat_type}:{chat_id}:{thread_id}"
+            ),
+            chat_id=chat_id,
+            chat_type=chat_type,
+            thread_id=thread_id,
+        )
+    finally:
+        sdb.close()
+
+
+def test_store_task_origin_resolves_sessions_table_when_env_blind(monkeypatch, worker_env):
+    """t_13a75d38 FINDING 1: the tool executor lane runs env-blind (a
+    bg-review fork has a paren session id but none of the chat env vars).
+    _store_task_origin must resolve coordinates AUTHORITATIVELY from the
+    sessions table via the origin session id — including stripping the
+    ``:bg-review`` sub-lane suffix — not from os.environ."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+
+    # Env-blind: nothing chat-related in the environment.
+    monkeypatch.delenv("HERMES_SESSION_PLATFORM", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_CHAT_ID", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_THREAD_ID", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_CHAT_TYPE", raising=False)
+
+    # Seed the parent session row (the bg-review fork itself has no row —
+    # the PARENT does, and carries the real coordinates).
+    parent_id = "20261130_031553_249a6e73"
+    _seed_session_row("test-worker", parent_id)
+    fork_id = f"{parent_id}:bg-review"
+
+    captured = {}
+    monkeypatch.setattr(
+        kb, "store_origin_routing",
+        lambda _conn, task_id, **kwargs: captured.update(kwargs),
+    )
+
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="env-blind", assignee="test-worker")
+        kt._store_task_origin(conn, tid, origin_session_id=fork_id)
+
+    assert captured.get("platform") == "telegram"
+    assert captured.get("chat_id") == "-1004406953125"
+    assert captured.get("thread_id") == "6"
+    assert captured.get("chat_type") == "group"
+    assert captured.get("allow_non_session") is True
+
+
+def test_store_task_origin_falls_back_to_env_when_no_session_row(monkeypatch, worker_env):
+    """When no session row exists (headless CLI/cron), env coordinates are
+    still the fallback — behavior preserved from t_be42546e."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
+    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "chat-42")
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+
+    captured = {}
+    monkeypatch.setattr(
+        kb, "store_origin_routing",
+        lambda _conn, task_id, **kwargs: captured.update(kwargs),
+    )
+
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="env-fallback", assignee="test-worker")
+        kt._store_task_origin(conn, tid, origin_session_id=None)
+
+    assert captured.get("platform") == "telegram"
+    assert captured.get("chat_id") == "chat-42"
+
+
 # ---------------------------------------------------------------------------
 # Attachments — kanban_attach / kanban_attach_url / kanban_attachments
 # ---------------------------------------------------------------------------

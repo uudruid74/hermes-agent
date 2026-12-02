@@ -1571,6 +1571,12 @@ def _resolve_session_chat(
     ``session_key`` (format: agent:<agent>:<platform>:<chat_type>:<chat>).
     The chat_id column is the authoritative chat destination; the key supplies
     the platform. Returns None when the profile or session row can't be read.
+
+    Sub-lane suffix handling (t_13a75d38): a session id may carry an
+    executor-lane suffix (e.g. ``20261130_031553_249a6e73:bg-review`` for a
+    background-review fork). The suffix is stripped one segment at a time
+    until a session row is found — the PARENT session is the authoritative
+    coordinate source, never the env mirror (stale-env leak guard).
     """
     if not session_id:
         return None
@@ -1587,13 +1593,24 @@ def _resolve_session_chat(
         db_path = Path(profile_home) / "state.db"
         if not db_path.exists():
             return None
+        # Progressive suffix stripping: try the full id, then drop one
+        # `:segment` at a time until a row is found.
+        candidate_ids = [session_id]
+        base = session_id
+        while ":" in base:
+            base = base.rsplit(":", 1)[0]
+            candidate_ids.append(base)
         conn = sqlite3.connect(str(db_path))
         conn.row_factory = sqlite3.Row
         try:
-            row = conn.execute(
-                "SELECT * FROM sessions WHERE id = ?",
-                (session_id,),
-            ).fetchone()
+            row = None
+            for candidate in candidate_ids:
+                row = conn.execute(
+                    "SELECT * FROM sessions WHERE id = ?",
+                    (candidate,),
+                ).fetchone()
+                if row is not None:
+                    break
         finally:
             conn.close()
         if row is None:
@@ -2622,19 +2639,44 @@ def _store_cli_implicit_origin(
 ) -> None:
     """Store an implicit CLI origin from the session env.
 
-    Preference order (Evan 2026-12-01, t_be42546e):
-    1. HERMES_SESSION_PLATFORM + HERMES_SESSION_CHAT_ID (CHAT COORDINATES —
-       the wake must anchor the worker in the chat/topic where the task was
-       created; this is the same source the plan path uses, and the pre-
-       432363c37c mechanism that worked and was silently lost when the
-       session-id requirement made origin storage impossible in those shells).
-    2. HERMES_SESSION_ID (durable session handle — fallback only when no chat
-       coordinates are available, e.g. headless CLI/cron).
+    Preference order (Evan 2026-12-01, t_be42546e / t_13a75d38):
+    1. AUTHORITATIVE session-row resolution — the origin session id (from
+       HERMES_SESSION_ID) is looked up in the profile's sessions table, which
+       carries the real chat coordinates (chat_id/thread_id/chat_type). This
+       is the source of truth even when the env mirror lacks them (bg-review
+       executor lanes carry the parent session id but none of the chat env
+       vars). Environment variables are deliberately untrusted after session
+       engagement (stale-env leak guard).
+    2. HERMES_SESSION_PLATFORM + HERMES_SESSION_CHAT_ID (CHAT COORDINATES —
+       fallback for hosts with no session row, e.g. headless CLI/cron).
+    3. HERMES_SESSION_ID (durable session handle — last resort).
     Neither present → nothing to store; exit quietly.
 
     ``overwrite`` is reserved for assignment/reassignment paths. Create-time
     callers keep the idempotent first-writer-wins default.
     """
+    session_id = os.environ.get("HERMES_SESSION_ID", "").strip()
+    if session_id:
+        try:
+            resolved = _resolve_session_chat(
+                (os.environ.get("USERNAME") or "").strip() or None,
+                session_id,
+            )
+        except Exception:
+            resolved = None
+        if resolved:
+            kb.store_origin_routing(
+                conn,
+                task_id,
+                platform=resolved[0],
+                chat_id=resolved[1],
+                thread_id=resolved[3],
+                chat_type=resolved[2],
+                profile=(os.environ.get("USERNAME") or "").strip(),
+                allow_non_session=True,
+                overwrite=overwrite,
+            )
+            return
     platform = os.environ.get("HERMES_SESSION_PLATFORM", "").strip()
     chat_id = os.environ.get("HERMES_SESSION_CHAT_ID", "").strip()
     if platform and chat_id:
@@ -2653,7 +2695,6 @@ def _store_cli_implicit_origin(
         except Exception as exc:
             print(f"kanban: failed to store origin routing from env: {exc}", file=sys.stderr)
         return
-    session_id = os.environ.get("HERMES_SESSION_ID", "").strip()
     if session_id:
         try:
             kb.store_origin_routing(
