@@ -4171,17 +4171,41 @@ def _review_ask_target(
     dispatcher (``sticky_dispatcher_for_task`` — stamp, own row, ancestor
     walk, origin), else None — the caller falls back to the human (the human
     is the dispatcher for self-dispatched tasks). ``to-worker`` (a reviewer
-    requesting changes): always the assignee.
+    requesting changes): always the assignee. ``to-reviewer`` (a capability /
+    transient block surfacing for re-disposition): the task's ``reviewer``
+    column, else its ``creator``, else the sticky dispatcher — a literal
+    ``"user"`` role is never wakeable and falls through to the next source.
     """
     row = conn.execute(
-        "SELECT assignee FROM tasks WHERE id = ?", (task_id,)
+        "SELECT assignee, reviewer, creator FROM tasks WHERE id = ?", (task_id,)
     ).fetchone()
     if row is None:
         return None
     assignee = str(row["assignee"] or "").strip()
     if direction == "to-worker":
         return assignee or None
-    return sticky_dispatcher_for_task(conn, task_id)
+    if direction == "to-reviewer":
+        reviewer = str(row["reviewer"] or "").strip()
+        if reviewer and reviewer != "user":
+            return reviewer
+        creator = str(row["creator"] or "").strip()
+        if creator and creator != "user":
+            return creator
+        return sticky_dispatcher_for_task(conn, task_id)
+    # to-dispatcher: the canonical sticky dispatcher chain first, then the
+    # unified stored-role fallback — the creator owns clarify even when no
+    # dispatcher stamp resolves (e.g. self-created plans where created_by ==
+    # assignee and no origin profile exists).
+    sticky = sticky_dispatcher_for_task(conn, task_id)
+    if sticky:
+        return sticky
+    creator = str(row["creator"] or "").strip()
+    if creator and creator != "user":
+        return creator
+    reviewer = str(row["reviewer"] or "").strip()
+    if reviewer and reviewer != "user":
+        return reviewer
+    return None
 
 
 def send_dispatcher_message(
@@ -4209,7 +4233,7 @@ def send_dispatcher_message(
     text = str(text or "").strip()
     if not text:
         return False, "message text is required"
-    if direction not in ("to-dispatcher", "to-worker"):
+    if direction not in ("to-dispatcher", "to-worker", "to-reviewer"):
         return False, f"unknown direction: {direction}"
     try:
         with write_txn(conn):
@@ -7162,7 +7186,7 @@ def block_task(
                        worker_pid    = NULL,
                        block_kind    = ?
                  WHERE id = ?
-                   AND status IN ('running', 'ready')
+                   AND status IN ('running', 'ready', 'manual')
                 """ + ("" if expected_run_id is None else " AND current_run_id = ?"),
                 (kind, task_id) if expected_run_id is None
                 else (kind, task_id, int(expected_run_id)),

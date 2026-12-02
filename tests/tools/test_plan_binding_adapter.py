@@ -817,7 +817,10 @@ def test_schema_replaces_done_and_status_with_advance_summary_handoff_continue()
     commands = properties["command"]["enum"]
 
     assert "done" not in commands
-    assert "status" not in properties
+    # 'status' exists only as the plan list filter (approved §(h)) — it
+    # must never act as a state-toggle verb.
+    assert "status" in properties
+    assert "filter" in properties["status"]["description"].lower()
     assert {"advance", "handoff", "continue"}.issubset(commands)
     assert "files" in properties["summary"]["description"].lower()
     assert "advance" in properties["summary"]["description"]

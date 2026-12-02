@@ -1817,7 +1817,85 @@ def _terminal(agent, outcome: str, reason: Optional[str]) -> str:
     return f"Plan {result.task_id} {outcome}; restored {result.restored_task_id or 'no parent'}"
 
 
-def cmd_fail(agent, reason: str = "") -> str:
+_ROUTABLE_FAIL_KINDS = {"dependency", "needs_input", "capability", "transient"}
+
+
+def _routable_fail(agent, reason: str, kind: str) -> str:
+    """Park the active plan via the routable block (§(b)).
+
+    ``dependency`` parks in ``todo`` with nobody woken (auto-resumes when
+    parents finish); ``needs_input`` routes the question to the creator and
+    stays parked; ``capability`` / ``transient`` surface to the reviewer for
+    re-disposition and stay blocked. The binding is left in place — unpark
+    happens through the reviewer/creator channels (``plan review`` / unblock),
+    after which the still-bound worker can ``continue``.
+    """
+    from hermes_cli import execution_bindings as bindings
+
+    conn = _legacy()._get_kanban_db()
+    key, binding, error = _current(conn, agent)
+    if error:
+        return error
+    if binding is None:
+        return "ERROR: No active plan"
+
+    from hermes_cli.kanban_db import block_task, send_dispatcher_message
+
+    ok = block_task(
+        conn,
+        binding.task_id,
+        reason=reason or "unspecified",
+        kind=kind,
+    )
+    if not ok:
+        return (
+            f"ERROR: could not fail {binding.task_id} "
+            f"(unknown id or not in running/ready)"
+        )
+    if kind == "needs_input":
+        send_dispatcher_message(
+            conn,
+            binding.task_id,
+            direction="to-dispatcher",
+            kind="clarify",
+            text=f"Question: {reason or 'unspecified'}",
+            actor=_legacy()._get_agent_name(agent),
+        )
+    elif kind in {"capability", "transient"}:
+        send_dispatcher_message(
+            conn,
+            binding.task_id,
+            direction="to-reviewer",
+            kind="blocked",
+            text=f"{kind} block: {reason or 'unspecified'}",
+            actor=_legacy()._get_agent_name(agent),
+        )
+    _sync_subject_from_binding(agent)
+    _request_completion_compression(agent)
+    landed = conn.execute(
+        "SELECT status FROM tasks WHERE id = ?", (binding.task_id,)
+    ).fetchone()
+    status = landed["status"] if landed is not None else "?"
+    return f"Task {binding.task_id} parked as {kind} (status: {status})"
+
+
+def cmd_fail(agent, reason: str = "", kind: Optional[str] = None) -> str:
+    """Fail the active plan.
+
+    With ``kind`` in ``dependency|needs_input|capability|transient`` this
+    parks the task through the routable block routing (§(b)) instead of
+    closing it. Without a kind it keeps the legacy meaning — close the plan
+    as failed (``plan block`` / ``plan archive`` remain the separate
+    emergency/escalation verbs).
+    """
+    if kind:
+        kind = str(kind).strip().lower()
+        if kind not in _ROUTABLE_FAIL_KINDS:
+            return (
+                "ERROR: 'kind' must be one of dependency, needs_input, "
+                "capability, transient"
+            )
+        return _routable_fail(agent, reason or "", kind)
     return _terminal(agent, "failed", reason)
 
 

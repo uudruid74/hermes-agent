@@ -1139,8 +1139,18 @@ def _cmd_remind(agent, task_id: Optional[str] = None) -> str:
 # command: fail
 # ---------------------------------------------------------------------------
 
-def _cmd_fail(agent, reason: str = "") -> str:
-    """Archive a failed plan and apply debug-plan rating incentives."""
+def _cmd_fail(agent, reason: str = "", kind: Optional[str] = None) -> str:
+    """Fail a plan.
+
+    With ``kind`` in ``dependency|needs_input|capability|transient`` this is
+    the routable kanban block (§(b) routing): ``dependency`` parks the task in
+    ``todo`` with nobody woken (auto-resumes when parents finish);
+    ``needs_input`` routes the question to the creator and stays parked;
+    ``capability`` / ``transient`` surface to the reviewer for re-disposition
+    and stay blocked. Without a kind it keeps the legacy meaning — archive a
+    failed plan and apply debug-plan rating incentives (``plan block`` /
+    ``plan archive`` remain the separate emergency/escalation verbs).
+    """
     session_id = _get_session_id(agent)
     if not session_id:
         return "ERROR: No active session"
@@ -1164,14 +1174,55 @@ def _cmd_fail(agent, reason: str = "") -> str:
         if not task:
             return f"Task {task_id} not found"
 
+        if task["status"] in {"done", "archived"}:
+            return f"ERROR: Task {task_id} is already closed"
+
+        if kind:
+            from hermes_cli.kanban_db import block_task, send_dispatcher_message
+
+            kind = str(kind).strip().lower()
+            if kind not in {"dependency", "needs_input", "capability", "transient"}:
+                return (
+                    "ERROR: 'kind' must be one of dependency, needs_input, "
+                    "capability, transient"
+                )
+            # Routable block — same state routing as kanban_block.
+            ok = block_task(
+                conn, task_id,
+                reason=reason or "unspecified",
+                kind=kind,
+            )
+            if not ok:
+                return (
+                    f"ERROR: could not fail {task_id} "
+                    f"(unknown id or not in running/ready)"
+                )
+            if kind == "needs_input":
+                send_dispatcher_message(
+                    conn, task_id,
+                    direction="to-dispatcher",
+                    kind="clarify",
+                    text=f"Question: {reason or 'unspecified'}",
+                    actor=_get_agent_name(agent),
+                )
+            elif kind in {"capability", "transient"}:
+                send_dispatcher_message(
+                    conn, task_id,
+                    direction="to-reviewer",
+                    kind="blocked",
+                    text=f"{kind} block: {reason or 'unspecified'}",
+                    actor=_get_agent_name(agent),
+                )
+            conn.commit()
+            sdb.clear_session_task_id(session_id)
+            return f"Task {task_id} parked as {kind}"
+
         status = task["status"]
         goal = task["task_goal"] or ""
         steps = json.loads(task["task_steps"]) if task["task_steps"] else []
         stepno = task["task_stepno"] or 1
         step_title = steps[stepno - 1] if stepno <= len(steps) else "unknown"
         plan_kind = _task_value(task, "plan_kind", "normal")
-        if status in {"done", "archived"}:
-            return f"ERROR: Task {task_id} is already closed"
 
         coder = None
         source_task_id = None
@@ -1811,7 +1862,13 @@ def plan(
         return _cmd_remind(agent, task_id)
 
     elif command == "fail":
-        return _kick_after(_cmd_fail(agent, reason or ""))
+        return _kick_after(
+            _cmd_fail(
+                agent,
+                reason or "",
+                None if kind in (None, "", "normal", "debug") else kind,
+            )
+        )
 
     elif command == "test-complete":
         return _kick_after(_cmd_test_complete(agent))
@@ -1977,8 +2034,8 @@ PLAN_SCHEMA = {
             },
             "kind": {
                 "type": "string",
-                "enum": ["normal", "debug"],
-                "description": "Plan kind for 'new'. Debug plans use tester/coder rating incentives.",
+                "enum": ["normal", "debug", "dependency", "needs_input", "capability", "transient"],
+                "description": "Plan kind. For 'new': normal/debug (debug plans use tester/coder rating incentives). For 'fail': dependency (park in todo, auto-resumes when parents finish, nobody woken), needs_input (route the question to the creator and park), capability/transient (surface to the reviewer for re-disposition and stay blocked). Omit kind on 'fail' for the legacy close-as-failed behavior.",
             },
             "debug_plan_id": {
                 "type": "string",
