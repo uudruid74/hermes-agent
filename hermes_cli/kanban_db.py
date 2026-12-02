@@ -3236,6 +3236,88 @@ def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
     return normalize_profile_name(assignee)
 
 
+def _get_agent_in_charge(conn: sqlite3.Connection, board: Optional[str]) -> Optional[str]:
+    """Read the board's Agent-In-Charge from ``board_state``.
+
+    Written by ``tools/set_session_tool.py::_store_agent_in_charge`` under the
+    key ``aic:<board_slug>`` (stage-2 AIC).  ``None`` when the board has no
+    recorded AIC.
+    """
+    slug = (board or "").strip() or "default"
+    try:
+        row = conn.execute(
+            "SELECT value FROM board_state WHERE key = ?", (f"aic:{slug}",)
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    value = row["value"] if isinstance(row, dict) else row[0]
+    return str(value).strip() or None
+
+
+def resolve_dispatch_roles(
+    conn: sqlite3.Connection,
+    *,
+    board: Optional[str],
+    assignee: Optional[str],
+    creator: Optional[str] = None,
+    reviewer: Optional[str] = None,
+    yolo: bool = False,
+    actor: Optional[str] = None,
+) -> tuple[Optional[str], Optional[str]]:
+    """Resolve the plan role pair (creator, reviewer) at dispatch — §(k).
+
+    The design (2026-11-14-plan-creator-approver-field.md §(k)) fixes the
+    rules:
+
+        creator  : explicit > agent-in-charge > (AIC == worker ? "user" : AIC)
+        reviewer : explicit > (yolo ? worker : creator)
+                   > (reviewer == worker ? "user" : reviewer)
+        worker   : assignee
+
+    ``worker`` is the assignee; the role columns are persisted ON the task at
+    dispatch and never recomputed afterwards (no re-derivation after a crash —
+    a worker-authored plan legitimately has creator == worker with a
+    *different* reviewer, and ``"user"`` is a legal value for both roles, so
+    no inference over profile names can recover the stored values).
+
+    This helper never decides anything itself beyond the spec's chain.  Where
+    the spec has no branch (no AIC recorded on the board), the actor
+    (``created_by``) is the fallback author; with neither, ``"user"`` owns the
+    plan.
+    """
+    worker = (assignee or "").strip() or None
+
+    # ── creator ──
+    explicit_creator = (creator or "").strip() or None
+    if explicit_creator is not None:
+        resolved_creator = explicit_creator
+    else:
+        aic = _get_agent_in_charge(conn, board)
+        if aic:
+            resolved_creator = "user" if aic == worker else aic
+        else:
+            resolved_creator = (actor or "").strip() or "user"
+
+    # ── reviewer ──
+    explicit_reviewer = (reviewer or "").strip() or None
+    if explicit_reviewer is not None:
+        resolved_reviewer = explicit_reviewer
+    elif yolo:
+        # yolo: the worker self-checks against the existing prompt — the
+        # worker IS the reviewer.  This is explicit, so the self-review
+        # guard below does not apply.
+        resolved_reviewer = worker
+    else:
+        resolved_reviewer = resolved_creator
+        if resolved_reviewer == worker:
+            # A worker does not review its own work by default.
+            resolved_reviewer = "user"
+
+    return resolved_creator, resolved_reviewer
+
+
 def create_task(
     conn: sqlite3.Connection,
     *,
@@ -3264,6 +3346,9 @@ def create_task(
     board: Optional[str] = None,
     project_id: Optional[str] = None,
     project_source_task_id: Optional[str] = None,
+    creator: Optional[str] = None,
+    reviewer: Optional[str] = None,
+    yolo: bool = False,
 ) -> str:
     """Create a new task and optionally link it under parent tasks.
 
@@ -3576,6 +3661,18 @@ def create_task(
                 if not board:
                     board = resolve_board_slug(None) or DEFAULT_BOARD
 
+                # Resolve plan roles at dispatch per §(k) and persist them ON
+                # the row — never recomputed afterwards (crash/resume/etc).
+                resolved_creator, resolved_reviewer = resolve_dispatch_roles(
+                    conn,
+                    board=board,
+                    assignee=assignee,
+                    creator=creator,
+                    reviewer=reviewer,
+                    yolo=yolo,
+                    actor=created_by,
+                )
+
                 conn.execute(
                     """
                     INSERT INTO tasks (
@@ -3586,8 +3683,8 @@ def create_task(
                         skills, max_retries, model_override, provider_override,
                         reasoning_effort,
                         goal_mode, goal_max_turns, session_id, board,
-                        block_kind
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        block_kind, creator, reviewer
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id,
@@ -3620,6 +3717,8 @@ def create_task(
                         # from recompute_ready auto-promotion and from the
                         # claim path; unblock_task is the only exit.
                         "approval" if task_status == "blocked" else None,
+                        resolved_creator,
+                        resolved_reviewer,
                     ),
                 )
                 for pid in parents:

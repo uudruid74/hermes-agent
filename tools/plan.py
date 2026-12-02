@@ -619,7 +619,10 @@ def _cmd_advance(agent, summary: str) -> str:
 
 def _cmd_dispatch(agent, title: str, goal: str, project: str, assignee: str,
                   steps: Optional[List[str]] = None,
-                  resume: Optional[str] = None) -> str:
+                  resume: Optional[str] = None,
+                  creator: Optional[str] = None,
+                  reviewer: Optional[str] = None,
+                  yolo: bool = False) -> str:
     """Create and dispatch a regular kanban task.
 
     ``goal`` and ``steps`` are capped here too (Evan, 2026-09-16).  A
@@ -669,15 +672,27 @@ def _cmd_dispatch(agent, title: str, goal: str, project: str, assignee: str,
 
     try:
         with kdb as conn:
+            board_slug = _resolve_board(project)
+            from hermes_cli.kanban_db import resolve_dispatch_roles
+            resolved_creator, resolved_reviewer = resolve_dispatch_roles(
+                conn,
+                board=board_slug,
+                assignee=assignee,
+                creator=creator,
+                reviewer=reviewer,
+                yolo=yolo,
+                actor=agent_name,
+            )
             conn.execute("""
                 INSERT INTO tasks (id, title, body, status, assignee, created_at,
                                    task_steps, task_goal, previous_task, project_id,
-                                   session_id, board, created_by)
-                VALUES (?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                   session_id, board, created_by, creator, reviewer)
+                VALUES (?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 task_id, title, body, assignee, int(time.time()),
                 steps_json, goal, resume, project,
-                session_id, _resolve_board(project), agent_name,
+                session_id, board_slug, agent_name,
+                resolved_creator, resolved_reviewer,
             ))
             conn.commit()
     except Exception as e:

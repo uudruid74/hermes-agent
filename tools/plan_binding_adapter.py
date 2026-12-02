@@ -214,14 +214,25 @@ def _insert_request(
         ).fetchone()
         if parent_row is not None and (parent_row["board"] or "").strip():
             resolved_board = str(parent_row["board"]).strip()
+    # Resolve plan roles at creation per §(k) — persisted once, never
+    # recomputed afterwards (the assignee is known even while the plan waits
+    # at the approval gate).
+    from hermes_cli.kanban_db import resolve_dispatch_roles
+
+    resolved_creator, resolved_reviewer = resolve_dispatch_roles(
+        conn,
+        board=resolved_board,
+        assignee=task_assignee,
+        actor=legacy._get_agent_name(agent),
+    )
     conn.execute(
         """
         INSERT INTO tasks (
             id, title, body, status, assignee, created_at, task_steps,
             task_step_expansions, task_stepno, task_goal, block_kind,
             prev_temperature, previous_task, session_id, board, plan_kind,
-            pre_approved, created_by
-        ) VALUES (?, ?, ?, 'blocked', ?, ?, ?, ?, 1, ?, 'approval', ?, ?, ?, ?, ?, ?, ?)
+            pre_approved, created_by, creator, reviewer
+        ) VALUES (?, ?, ?, 'blocked', ?, ?, ?, ?, 1, ?, 'approval', ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             task_id,
@@ -239,6 +250,8 @@ def _insert_request(
             kind,
             int(bool(pre_approved)),
             legacy._get_agent_name(agent),
+            resolved_creator,
+            resolved_reviewer,
         ),
     )
     plan_authorizations.create_pending_plan(
