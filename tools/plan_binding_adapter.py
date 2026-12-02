@@ -972,6 +972,8 @@ def _review_request_text(task, pending, *, auto_approved: bool = False) -> str:
         marker = "[X]" if index < pending.step_no else "[-]" if index == pending.step_no else "[ ]"
         lines.append(f"{marker} Step {index}: {step_text}")
     lines.extend(["", "Summary:", pending.summary, ""])
+    if pending.result:
+        lines.extend(["Result:", pending.result, ""])
     if auto_approved:
         lines.append(
             "YOLO auto-approved this step. Verify the evidence as usual; no human "
@@ -1186,7 +1188,7 @@ def _resolve_review(
     return message, result
 
 
-def cmd_advance(agent, summary: str, step: Optional[int] = None) -> str:
+def cmd_advance(agent, summary: str, step: Optional[int] = None, result: Optional[str] = None) -> str:
     """Submit one summary, then pause until dispatcher or user review."""
     from hermes_cli import execution_bindings as bindings
     from hermes_cli.plan_limits import summary_text_error
@@ -1202,23 +1204,24 @@ def cmd_advance(agent, summary: str, step: Optional[int] = None) -> str:
     if key is None or binding is None:
         return "ERROR: No active task"
     try:
-        result = bindings.advance_plan(
+        step_result = bindings.advance_plan(
             conn,
             key,
             expected_task_id=binding.task_id,
             expected_revision=binding.revision,
             summary=summary,
+            result=(result or "").strip() or None,
             actor=_legacy()._get_agent_name(agent),
             step=step,
         )
     except bindings.ExecutionBindingError as exc:
         return f"ERROR: {exc}"
 
-    pending = bindings.pending_step_review(conn, result.task_id)
+    pending = bindings.pending_step_review(conn, step_result.task_id)
     if pending is None:
-        return f"ERROR: Plan {result.task_id} did not create a pending review"
-    task = conn.execute("SELECT * FROM tasks WHERE id=?", (result.task_id,)).fetchone()
-    dispatcher = _dispatcher_for_task(conn, result.task_id)
+        return f"ERROR: Plan {step_result.task_id} did not create a pending review"
+    task = conn.execute("SELECT * FROM tasks WHERE id=?", (step_result.task_id,)).fetchone()
+    dispatcher = _dispatcher_for_task(conn, step_result.task_id)
     # A SELF-CREATED plan (creator IS assignee) has no AI dispatcher — the HUMAN
     # is the reviewer. Yolo must still work there: the answer is given by the
     # human, so the human satisfies the requirement that someone be able to
@@ -1228,13 +1231,13 @@ def cmd_advance(agent, summary: str, step: Optional[int] = None) -> str:
     if bool(task["plan_auto_approve"]):
         if not dispatcher and not _human_gate:
             return (
-                f"ERROR: Plan {result.task_id} has YOLO enabled but no reviewer "
+                f"ERROR: Plan {step_result.task_id} has YOLO enabled but no reviewer "
                 "is available for the required step notification. Review remains pending."
             )
         message, reviewed = _resolve_review(
             agent,
             conn,
-            task_id=result.task_id,
+            task_id=step_result.task_id,
             decision="approved",
             reviewer="yolo",
             reason=None,
@@ -1246,24 +1249,24 @@ def cmd_advance(agent, summary: str, step: Optional[int] = None) -> str:
         # No dispatcher means the human is the reviewer (self-created plan) —
         # they already answered yolo, so there is no one to notify.
         failure = (
-            _send_user(dispatcher, request, conn=conn, task_id=result.task_id)
+            _send_user(dispatcher, request, conn=conn, task_id=step_result.task_id)
             if dispatcher
             else None
         )
         suffix = f" Dispatcher notification failed: {failure}" if failure else ""
         if reviewed.closed:
             return (
-                f"Task {result.task_id} Step {reviewed.reviewed_step} auto-approved. "
+                f"Task {step_result.task_id} Step {reviewed.reviewed_step} auto-approved. "
                 f"Plan complete.{suffix}"
             )
         return (
-            f"Task {result.task_id} Step {reviewed.reviewed_step} auto-approved. "
+            f"Task {step_result.task_id} Step {reviewed.reviewed_step} auto-approved. "
             f"Now complete Step {reviewed.next_step_no}{suffix}"
         )
 
     request = _review_request_text(task, pending)
     if dispatcher:
-        failure = _send_user(dispatcher, request, conn=conn, task_id=result.task_id)
+        failure = _send_user(dispatcher, request, conn=conn, task_id=step_result.task_id)
         suffix = f" Dispatcher notification failed: {failure}" if failure else ""
         return (
             f"Step {pending.step_no} summary submitted. Pause and wait for "
@@ -1274,7 +1277,7 @@ def cmd_advance(agent, summary: str, step: Optional[int] = None) -> str:
     if callback is None:
         return (
             f"ERROR: Step {pending.step_no} summary submitted for plan "
-            f"{result.task_id}, but there is no dispatcher and no interactive "
+            f"{step_result.task_id}, but there is no dispatcher and no interactive "
             "user session available to approve or deny it. This step is now "
             "blocked with no reviewer — reopen this Plan from an interactive "
             "session or assign a dispatcher before advancing again."
@@ -1286,7 +1289,7 @@ def cmd_advance(agent, summary: str, step: Optional[int] = None) -> str:
                 choices=["Approve", "Deny", "Yolo"],
                 callback=callback,
                 agent=agent,
-                task_id=result.task_id,
+                task_id=step_result.task_id,
             )
         ).get("user_response", "")
     except (TypeError, ValueError, json.JSONDecodeError) as exc:
@@ -1337,7 +1340,7 @@ def cmd_advance(agent, summary: str, step: Optional[int] = None) -> str:
                         "Why is this step denied?",
                         callback=callback,
                         agent=agent,
-                        task_id=result.task_id,
+                        task_id=step_result.task_id,
                     )
                 ).get("user_response", "")
             ).strip()
@@ -1364,7 +1367,7 @@ def cmd_advance(agent, summary: str, step: Optional[int] = None) -> str:
     message, _reviewed = _resolve_review(
         agent,
         conn,
-        task_id=result.task_id,
+        task_id=step_result.task_id,
         decision=cast(Literal["approved", "denied", "yolo"], decision),
         reviewer="user",
         reason=reason,
@@ -1938,6 +1941,11 @@ def _format_plan(conn, task, *, include_summaries: bool, minimal: bool = False) 
         if include_summaries
         else {}
     )
+    results = (
+        bindings.plan_step_results(conn, task["id"])
+        if include_summaries
+        else {}
+    )
     denials = (
         bindings.plan_step_denials(conn, task["id"])
         if include_summaries
@@ -1957,6 +1965,8 @@ def _format_plan(conn, task, *, include_summaries: bool, minimal: bool = False) 
             lines.append(expansions[stepno])
         if stepno in summaries:
             lines.append(f"Summary: {summaries[stepno]}")
+        if stepno in results:
+            lines.append(f"Result: {results[stepno]}")
         if stepno in denials:
             lines.append(f"Denied: {denials[stepno]}")
         return "\n".join(lines)
@@ -1976,6 +1986,8 @@ def _format_plan(conn, task, *, include_summaries: bool, minimal: bool = False) 
             lines.extend(f"      {line}" for line in expansions[index].splitlines())
         if index in summaries:
             lines.append(f"      Summary: {summaries[index]}")
+        if index in results:
+            lines.append(f"      Result: {results[index]}")
         if index in denials:
             lines.append(f"      Denied: {denials[index]}")
     return "\n".join(lines)
@@ -2187,10 +2199,14 @@ def cmd_remind(agent, task_id: Optional[str] = None) -> str:
     from hermes_cli import execution_bindings as _eb
 
     denials = _eb.plan_step_denials(conn, task_id)
+    results = _eb.plan_step_results(conn, task_id)
     if task["status"] not in {"manual", "running"}:
         lines.append(f"Status: {task['status']} — this plan is closed, not active.")
         if task["status"] == "done" and steps:
             lines.append(f"Final step was: {steps[-1]}")
+        if results:
+            last = max(results)
+            lines.append(f"Step {last} result: {results[last]}")
         lines.append("")
         lines.append(
             "If this plan needs more work, call `plan repeat` with "
@@ -2241,6 +2257,8 @@ def cmd_remind(agent, task_id: Optional[str] = None) -> str:
         lines.append(f"Active Step: (out of range: {stepno} of {len(steps)})")
     if stepno in denials:
         lines.append(f"Last denial of this step: {denials[stepno]}")
+    if stepno is not None and stepno - 1 in results:
+        lines.append(f"Previous step result: {results[stepno - 1]}")
     if claim_warning is not None:
         wtid, wtitle, wstepno = claim_warning
         lines.append("")
@@ -2607,6 +2625,7 @@ def render_plan_spec(conn, task) -> str:
     steps = json.loads(task["task_steps"] or "[]")
     expansions = _step_expansions(task)
     summaries = bindings.plan_step_summaries(conn, task_id)
+    results = bindings.plan_step_results(conn, task_id)
     denials = bindings.plan_step_denials(conn, task_id)
     history = _step_run_history(conn, task_id)
 
@@ -2616,6 +2635,8 @@ def render_plan_spec(conn, task) -> str:
         record: list[str] = []
         if index in summaries:
             record.append(_quote(f"**Summary:** {summaries[index]}"))
+        if index in results:
+            record.append(_quote(f"**Result:** {results[index]}"))
         if index in denials:
             record.append(_quote(f"**Denied:** {denials[index]}"))
         entries = history.get(index) or []

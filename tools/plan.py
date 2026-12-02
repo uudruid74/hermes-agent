@@ -436,7 +436,9 @@ def _cmd_new(agent, title: str, goal: str, steps: List[str],
 # command: advance
 # ---------------------------------------------------------------------------
 
-def _cmd_advance(agent, summary: str) -> str:
+def _cmd_advance(
+    agent, summary: str, step: Optional[int] = None, result: Optional[str] = None
+) -> str:
     """Mark current step complete. Advance or finish."""
     session_id = _get_session_id(agent)
     if not session_id:
@@ -497,10 +499,22 @@ def _cmd_advance(agent, summary: str) -> str:
         # Log completion of this step
         note = f"Step {stepno} complete"
         note += f" — {summary}"
+        now = int(time.time())
         conn.execute(
             "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
-            (task_id, _get_agent_name(agent), note, int(time.time())),
+            (task_id, _get_agent_name(agent), note, now),
         )
+        if result and result.strip():
+            from hermes_cli import execution_bindings as bindings
+
+            bindings._set_step_result(
+                conn,
+                task_id,
+                stepno,
+                result.strip(),
+                actor=_get_agent_name(agent),
+                now=now,
+            )
 
         if stepno < len(steps):
             # Advance to next step
@@ -1723,6 +1737,7 @@ def plan(
     content_type: Optional[str] = None,
     parent: Optional[str] = None,
     child: Optional[str] = None,
+    result: Optional[str] = None,
 ) -> str:
     """Mandatory Action Protocol — multistep plan management.
 
@@ -1780,6 +1795,7 @@ def plan(
             _binding_cmd_advance(
                 agent,
                 summary.strip(),
+                result=(result or "").strip() or None,
                 step=step if isinstance(step, int) else None,
             )
         )
@@ -1941,6 +1957,10 @@ PLAN_SCHEMA = {
             "summary": {
                 "type": "string",
                 "description": "Required for 'advance' and 'handoff'. For 'advance', summarize what was done in this step, including any files changed. This single summary is submitted to the dispatcher or user for review. For 'handoff', summarize what has been done and what remains to complete the current step. Limited to 1024 characters — the limit lives in the limits manifest (plan_limits.PLAN_SUMMARY_MAX_CHARS) and the tool call is REFUSED over it; summaries are never truncated.",
+            },
+            "result": {
+                "type": "string",
+                "description": "Optional proof-bearing text for 'advance' (and the final advance that completes the plan): commit hashes, test counts, command output. Stored WHOLE and verbatim — never truncated, never middle-cut; it is not subject to the summary's 1024-char cap. The summary stays the short reviewer-facing claim.",
             },
             "decision": {
                 "type": "string",

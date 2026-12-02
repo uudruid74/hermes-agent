@@ -98,6 +98,7 @@ class PendingStepReview:
     task_id: str
     step_no: int
     summary: str
+    result: str
     worker: str
     profile: str
     root_session_id: str
@@ -311,6 +312,65 @@ def plan_step_denials(conn: sqlite3.Connection, task_id: str) -> dict[int, str]:
         if separator and step.isdigit():
             denials[int(step)] = reason  # later rows win: latest denial
     return denials
+
+
+def _set_step_result(
+    conn: sqlite3.Connection,
+    task_id: str,
+    step_no: int,
+    result: str,
+    *,
+    actor: str,
+    now: int,
+) -> None:
+    """Replace the stored result for one Plan step.
+
+    ``result`` is the proof-bearing text (commit hashes, test counts,
+    command output) and is stored WHOLE and verbatim — never truncated,
+    never middle-cut. Unlike ``summary`` there is no 1024-char cap (the
+    spec's use case is raw command output); the choke exists only to keep
+    it off the summary channel so the reviewer-facing claim stays short.
+    Mirrors ``_set_step_summary`` so it rides the same durable channel
+    (task comments = the Protected plan block, survives full compaction).
+    """
+    result = result or ""
+    if not result:
+        return
+    marker = f"[plan-step-result:{step_no}] "
+    row = conn.execute(
+        "SELECT id FROM task_comments WHERE task_id = ? AND body LIKE ?",
+        (task_id, f"{marker}%"),
+    ).fetchone()
+    body = marker + result
+    if row is None:
+        conn.execute(
+            "INSERT INTO task_comments (task_id, author, body, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (task_id, actor, body, now),
+        )
+    else:
+        conn.execute(
+            "UPDATE task_comments SET author = ?, body = ?, created_at = ? "
+            "WHERE id = ?",
+            (actor, body, now, row["id"]),
+        )
+
+
+def plan_step_results(conn: sqlite3.Connection, task_id: str) -> dict[int, str]:
+    """Return the stored result for each Plan step, keyed by step no."""
+    results: dict[int, str] = {}
+    rows = conn.execute(
+        "SELECT body FROM task_comments WHERE task_id = ? "
+        "AND body LIKE '[plan-step-result:%' ORDER BY id",
+        (task_id,),
+    ).fetchall()
+    prefix = "[plan-step-result:"
+    for row in rows:
+        marker, separator, result = row["body"].partition("] ")
+        step = marker.removeprefix(prefix)
+        if separator and step.isdigit():
+            results[int(step)] = result
+    return results
 
 
 def _set_step_denial(
@@ -623,6 +683,7 @@ def _close_plan_in_txn(
     reason: Optional[str],
     actor: str,
     status_note: Optional[str] = None,
+    result_note: Optional[str] = None,
 ) -> PlanStepResult:
     task = _task_row(conn, current.task_id)
     if task["status"] != "manual":
@@ -652,6 +713,15 @@ def _close_plan_in_txn(
             current.task_id,
             step_no,
             status_note,
+            actor=actor,
+            now=now,
+        )
+    if outcome == "done" and result_note:
+        _set_step_result(
+            conn,
+            current.task_id,
+            step_no,
+            result_note,
             actor=actor,
             now=now,
         )
@@ -996,6 +1066,7 @@ def pending_step_review(
             task_id=task_id,
             step_no=int(payload["step"]),
             summary=str(payload["summary"]),
+            result=str(payload.get("result") or ""),
             worker=str(payload["worker"]),
             profile=str(payload["profile"]),
             root_session_id=str(payload["root_session_id"]),
@@ -1016,6 +1087,7 @@ def _advance_plan_transaction(
     summary: str,
     actor: str,
     step: Optional[int] = None,
+    result: Optional[str] = None,
 ) -> PlanStepResult:
     """Record one summary and hold the active step for independent review."""
     _validate_key(key)
@@ -1060,6 +1132,15 @@ def _advance_plan_transaction(
             actor=actor,
             now=now,
         )
+        if result:
+            _set_step_result(
+                conn,
+                current.task_id,
+                step_no,
+                result,
+                actor=actor,
+                now=now,
+            )
         _append_event(
             conn,
             current.task_id,
@@ -1068,6 +1149,7 @@ def _advance_plan_transaction(
                 **_binding_payload(key, current.revision),
                 "step": step_no,
                 "summary": summary,
+                "result": result or "",
                 "worker": actor,
             },
             now=now,
@@ -1091,6 +1173,7 @@ def advance_plan(
     summary: str,
     actor: str,
     step: Optional[int] = None,
+    result: Optional[str] = None,
 ) -> PlanStepResult:
     """Submit one step summary for review without moving the Plan."""
     return _advance_plan_transaction(
@@ -1101,6 +1184,7 @@ def advance_plan(
         summary=summary,
         actor=actor,
         step=step,
+        result=result,
     )
 
 
@@ -1199,6 +1283,7 @@ def review_plan_step(
                 reason=None,
                 actor=pending.worker,
                 status_note=pending.summary,
+                result_note=pending.result,
             )
             # The step passed review: its denial no longer rides the
             # Protected plan block.
