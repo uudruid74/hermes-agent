@@ -763,8 +763,14 @@ def test_tell_transient_failure_recovers_on_second_attempt(monkeypatch, tmp_path
     assert result["dispatched"] is True
     # The visible copy is posted by the FIRST attempt only; retry attempts
     # carry the skip marker so Evan does not get one copy per attempt.
-    assert envs[0] is None
+    # Every attempt forces the copy (tell visibility law, Evan 2026-11-11) —
+    # the tell body is a tool call the user cannot otherwise see — but only
+    # the first attempt is allowed to actually post it.
+    assert envs[0] is not None
+    assert envs[0].get("HERMES_SEND_FORCE_COPY") == "1"
+    assert envs[0].get("HERMES_SEND_SKIP_COPY") is None
     assert envs[1] is not None
+    assert envs[1].get("HERMES_SEND_FORCE_COPY") == "1"
     assert envs[1].get("HERMES_SEND_SKIP_COPY") == "1"
     assert not log.exists()
 

@@ -319,9 +319,15 @@ def tell_tool(
     unsuccessful: dict | None = None
     attempts = 0
     for attempt in range(TELL_MAX_ATTEMPTS):
-        env = None
+        # Tell visibility law (Evan 2026-11-11, restored 2026-12-02): the tell
+        # payload is a TOOL CALL — the user cannot see it in the topic the way
+        # they see an agent's own message. So the visible copy is MANDATORY and
+        # must survive same-topic suppression (that rule exists for mentions,
+        # whose body is already on screen). HERMES_SEND_SKIP_COPY still de-dupes
+        # the copy across retries, so it applies only from the second attempt.
+        env = dict(os.environ)
+        env["HERMES_SEND_FORCE_COPY"] = "1"
         if attempt > 0:
-            env = dict(os.environ)
             env["HERMES_SEND_SKIP_COPY"] = "1"
         try:
             outcome = _send_once(agent, target, wrapped, env=env)

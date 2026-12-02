@@ -748,9 +748,23 @@ def cmd_send(args: argparse.Namespace) -> None:
     # the sender; later attempts set HERMES_SEND_SKIP_COPY so the mandatory
     # visible copy is posted once, not once per attempt.
     skip_visible_copy = os.environ.get("HERMES_SEND_SKIP_COPY") == "1"
-    # H7 (Evan 2026-12-01): same-topic wakes need no visible copy — the user
-    # already sees the traffic in the topic. Cross-chat/DM keep the copy.
-    if not skip_visible_copy and wake_raw:
+    # Channel decides, not topic (Evan 2026-12-02). Two different rules were
+    # colliding here:
+    #   * MENTIONS — the wake body IS the agent's own message, already visible
+    #     in the topic. Its copy is the outgoing+incoming duplicate Evan
+    #     reported, so H7's same-topic suppression is correct.
+    #   * TELLS — the body is a TOOL CALL the user cannot see anywhere. Evan
+    #     2026-11-11: "At NO TIME EVER should [I] be denied from seeing the
+    #     messages that are traveling through my system. A tell command MUST
+    #     show me the full payload, always." H7 keyed on the topic and so
+    #     suppressed in-topic tells too, silently overriding that law.
+    # A forced copy therefore wins over same-topic suppression.
+    force_copy = os.environ.get("HERMES_SEND_FORCE_COPY") == "1"
+    if force_copy:
+        skip_visible_copy = False
+    elif not skip_visible_copy and wake_raw:
+        # H7 (Evan 2026-12-01): same-topic MENTION wakes need no visible copy —
+        # the user already sees the traffic in the topic. Cross-chat/DM keep it.
         skip_visible_copy = _same_topic_wake(wake_raw)
     if wake_raw and not skip_visible_copy:
         try:

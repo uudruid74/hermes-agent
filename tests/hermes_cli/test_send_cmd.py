@@ -513,6 +513,67 @@ def test_t_copy_spawn_failure_reports_copy_error(fake_tool, monkeypatch, capsys)
     assert "hermes send -u" in out
 
 
+# ---------------------------------------------------------------------------
+# Channel decides, not topic (Evan 2026-12-02): a tell's copy survives H7.
+# ---------------------------------------------------------------------------
+
+
+def _same_topic_session(monkeypatch):
+    """Put the calling session in the same chat+thread the wake targets."""
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
+    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "-1001234567890")
+    monkeypatch.setenv("HERMES_SESSION_THREAD_ID", "6")
+
+
+def _spawn_in_topic_wake(monkeypatch, *, force_copy):
+    """Run one in-topic `-t` wake and return the spawned copy argv lists."""
+    import hermes_cli.profiles
+
+    from hermes_cli import _subprocess_compat
+
+    monkeypatch.setattr(send_cmd, "_load_hermes_env", lambda: None)
+    # Isolate the copy DECISION from target resolution (which has its own test).
+    monkeypatch.setattr(send_cmd, "_wake_copy_target", lambda t: t)
+    monkeypatch.setattr(hermes_cli.profiles, "profile_exists", lambda name: False)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.delenv("HERMES_SEND_SKIP_COPY", raising=False)
+    if force_copy:
+        monkeypatch.setenv("HERMES_SEND_FORCE_COPY", "1")
+    else:
+        monkeypatch.delenv("HERMES_SEND_FORCE_COPY", raising=False)
+
+    copies = []
+    monkeypatch.setattr(
+        _subprocess_compat,
+        "spawn_detached",
+        lambda argv, **_kw: copies.append(list(argv)) or object(),
+    )
+
+    args = _parse(["-t", "zephyr:telegram:-1001234567890:6", "ping"])
+    with pytest.raises(SystemExit) as exc:
+        send_cmd.cmd_send(args)
+    assert exc.value.code == 0
+    return copies
+
+
+def test_same_topic_mention_wake_posts_no_visible_copy(fake_tool, monkeypatch):
+    """An in-topic MENTION must not post a copy: its body IS the agent's own
+    visible message, so the copy was the outgoing+incoming duplicate Evan
+    reported 2026-12-02."""
+    _same_topic_session(monkeypatch)
+    assert _spawn_in_topic_wake(monkeypatch, force_copy=False) == []
+
+
+def test_same_topic_tell_wake_forces_visible_copy(fake_tool, monkeypatch):
+    """A tell's payload is a tool call the user cannot see, so its copy is
+    mandatory even in the same topic (Evan 2026-11-11 visibility law)."""
+    _same_topic_session(monkeypatch)
+    copies = _spawn_in_topic_wake(monkeypatch, force_copy=True)
+    assert len(copies) == 1
+    assert copies[0][:2] == ["hermes", "send"]
+    assert "-u" in copies[0]
+
+
 def test_wake_copy_target_routes_each_shape(monkeypatch):
     import hermes_cli.profiles
 
