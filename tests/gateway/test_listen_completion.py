@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -11,7 +12,7 @@ import pytest
 from gateway.config import Platform
 from gateway.platforms.base import MessageEvent, MessageType
 from gateway.session import SessionSource
-from gateway.listen import ListenStore, maybe_process_complete
+from gateway.listen import LISTEN_QUIET_SECONDS, ListenStore, maybe_process_complete
 
 
 @pytest.fixture
@@ -66,12 +67,22 @@ class TestListenStore:
         assert len(rows) == 1  # still active
 
     def test_mark_reply_completes_and_finalizes(self, store):
+        """Quiescence law (Evan 2026-12-02): all replies + silence finalizes.
+
+        The last mark opens the quiet window instead of closing the listen
+        inline, because an agent mid-turn can end one message and keep
+        working. The sweeper finalizes once the window elapses undisturbed.
+        """
         _start(store)
         with patch("gateway.listen._wake_aic_for_completion") as wake:
             completed = store.mark_reply("telegram:-1001234567890:6", "gopher")
             assert completed is None
             completed = store.mark_reply("telegram:-1001234567890:6", "zephyr")
-        assert completed is not None
+            assert completed is None, "all-replied must still wait for silence"
+            assert len(store.active_for_topic("telegram:-1001234567890:6")) == 1
+            assert store.finalize_quiet(now=int(time.time())) == [], "window open"
+            done = store.finalize_quiet(now=int(time.time()) + LISTEN_QUIET_SECONDS + 5)
+        assert done, "sweeper must finalize once the quiet window elapses"
         assert store.active_for_topic("telegram:-1001234567890:6") == []
         wake.assert_called_once()
         assert wake.call_args.kwargs["expired"] is False
@@ -112,7 +123,34 @@ class TestMaybeProcessComplete:
         assert got is None  # still waiting on zephyr
         with patch("gateway.listen.ListenStore", return_value=store):
             got = maybe_process_complete(_event(profile="zephyr"), profile="zephyr")
+        # All expected replied — but the listen holds for the quiet window so a
+        # still-processing agent can never be cut off (Evan 2026-12-02).
+        assert got is None
+        row = store.active_for_topic("telegram:-1001234567890:6")[0]
+        assert json.loads(row["replies"]) == {"gopher": 1, "zephyr": 1}
+
+    def test_single_agent_listen_completes_inline(self, store):
+        """A one-agent listen has no one left to wait for: the mark is silence."""
+        _start(store, expected=("gopher",))
+        with patch("gateway.listen._wake_aic_for_completion"):
+            got = store.mark_reply("telegram:-1001234567890:6", "gopher")
         assert got is not None
+
+    def test_straggler_activity_restarts_quiet_window(self, store):
+        """A second message from an expected agent must reopen the window."""
+        _start(store)
+        with patch("gateway.listen._wake_aic_for_completion"):
+            store.mark_reply("telegram:-1001234567890:6", "gopher")
+            store.mark_reply("telegram:-1001234567890:6", "zephyr")
+            first = int(store.active_for_topic("telegram:-1001234567890:6")[0]["quiet_until"])
+        # 10s later the straggler speaks again — a deterministic clock, since
+        # a same-second mark cannot show the extension.
+        with patch("gateway.listen.time.time", return_value=float(first - LISTEN_QUIET_SECONDS + 10)):
+            with patch("gateway.listen._wake_aic_for_completion"):
+                store.mark_reply("telegram:-1001234567890:6", "gopher")  # straggler
+        second = int(store.active_for_topic("telegram:-1001234567890:6")[0]["quiet_until"])
+        assert second == first + 10, "activity must push the window forward"
+        assert store.finalize_quiet(now=first + 1) == [], "window restarted"
 
     def test_never_raises(self, store):
         event = _event()
@@ -191,3 +229,41 @@ class TestAdapterHookProfileInjection:
             )
         rows = store.active_for_topic("telegram:-1001234567890:6")
         assert json.loads(rows[0]["replies"]) == {"gopher": 1, "zephyr": 0}
+
+
+class TestStaleTurnFreshness:
+    """Evan 2026-12-02: "It saw his previous turn end and triggered."
+
+    on_processing_complete fires for any turn ending in the topic. A turn that
+    was already running when the listen started cannot be a reply to it.
+    """
+
+    def test_stale_latest_message_is_not_a_reply(self, store, monkeypatch):
+        from gateway import listen as ls
+
+        _start(store)
+        lid_rows = store.active_for_topic("telegram:-1001234567890:6")
+        created = int(lid_rows[0]["created_at"])
+        # ornith's last assistant message predates the listen by 60s
+        monkeypatch.setattr(ls, "_latest_reply",
+                            lambda prof, key: ("earlier work", float(created - 60)))
+        with patch("gateway.listen.ListenStore", return_value=store):
+            with patch("gateway.listen._wake_aic_for_reply") as wake:
+                got = ls.maybe_process_complete(_event(profile="gopher"), profile="gopher")
+        assert got is None
+        wake.assert_not_called()
+        row = store.active_for_topic("telegram:-1001234567890:6")[0]
+        assert json.loads(row["replies"]) == {"gopher": 0, "zephyr": 0}
+
+    def test_fresh_latest_message_counts(self, store, monkeypatch):
+        from gateway import listen as ls
+
+        _start(store, expected=("gopher",))
+        created = int(store.active_for_topic("telegram:-1001234567890:6")[0]["created_at"])
+        monkeypatch.setattr(ls, "_latest_reply",
+                            lambda prof, key: ("fresh reply", float(created + 5)))
+        with patch("gateway.listen.ListenStore", return_value=store):
+            with patch("gateway.listen._wake_aic_for_reply") as wake:
+                got = ls.maybe_process_complete(_event(profile="gopher"), profile="gopher")
+        assert got is not None
+        wake.assert_called_once()

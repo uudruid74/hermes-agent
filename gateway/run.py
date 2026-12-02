@@ -11485,7 +11485,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanStartupSyncMixin, Ga
                 from gateway.listen import finalize_expired_forever
 
                 self._listen_sweeper_task = asyncio.create_task(
-                    finalize_expired_forever(interval_s=60.0)
+                    # 15s, not 60s: this sweep is also what closes an
+                    # all-replied listen once the quiet window elapses
+                    # (Evan 2026-12-02 quiescence law). At 60s the listener
+                    # could sit a full extra minute after the last agent went
+                    # silent. Two indexed SQLite reads every 15s is nothing.
+                    finalize_expired_forever(interval_s=15.0)
                 )
                 _bg2 = getattr(self, "_background_tasks", None)
                 if _bg2 is not None:

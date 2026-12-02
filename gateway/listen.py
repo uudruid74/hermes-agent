@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 import subprocess
 import time
@@ -35,6 +36,14 @@ _SHARED_CHAT_TYPES = {"group", "supergroup", "channel"}
 # turned off forever ("we should have an absolute timeout so that the listener
 # doesn't have their tool calls turned off forever").
 LISTEN_DEADLINE_SECONDS = 900  # 15 minutes
+
+# Completion quiescence (Evan 2026-12-02): "It needs to wait for all agents
+# to go silent completely." A reply mark only counts once the agent's
+# processing has gone quiet — an agent mid-turn (long tool calls, streamed
+# chunks, subagents) can end one message while still working. The all-replied
+# finalize waits for a quiet window of this many seconds AFTER the last reply
+# mark, and any new activity from an expected agent restarts the window.
+LISTEN_QUIET_SECONDS = 30
 
 # Early bump: a mentioned agent that has NOT replied by this fraction of the
 # deadline gets one nudge. Fires once per listen per agent. The delay is
@@ -137,6 +146,7 @@ class ListenStore:
                 for _ddl in (
                     f"ALTER TABLE {LISTEN_TABLE} ADD COLUMN bumped TEXT NOT NULL DEFAULT '[]'",
                     f"ALTER TABLE {LISTEN_TABLE} ADD COLUMN deadline_seconds INTEGER NOT NULL DEFAULT {LISTEN_DEADLINE_SECONDS}",
+                    f"ALTER TABLE {LISTEN_TABLE} ADD COLUMN quiet_until INTEGER NOT NULL DEFAULT 0",
                 ):
                     try:
                         conn.execute(_ddl)
@@ -195,29 +205,70 @@ class ListenStore:
 
     def mark_reply(self, topic_key: str, profile: str) -> Optional[str]:
         """Mark ``profile`` as replied in an active listen; returns the
-        completed listen_id when all expected agents have replied."""
+        completed listen_id when all expected agents have replied — AND
+        gone quiet (Evan 2026-12-02 quiescence law).
+
+        A reply mark only finalizes the listen after ``LISTEN_QUIET_SECONDS``
+        have passed with no further activity from any expected agent. Any new
+        reply-processing in the topic (an expected agent still mid-turn, or a
+        follow-up message) restarts the quiet window. An agent whose turn is
+        still running therefore can never close the listen by finishing one
+        message — the finalize waits for total silence.
+        """
         conn = self._connect()
         completed: Optional[str] = None
         try:
             rows = self.active_for_topic(topic_key)
+            now = int(time.time())
             for row in rows:
                 expected = json.loads(row["expected"])
                 if profile not in expected:
+                    # Not an expected agent, but still topic activity: restart
+                    # the quiet window of any listen that is one-mark-from-done
+                    # (a straggler's second message must never finalize early).
+                    self._touch_quiet_window(conn, row, now)
                     continue
                 replies = json.loads(row["replies"])
                 if replies.get(profile):
+                    self._touch_quiet_window(conn, row, now)
                     continue
                 replies[profile] = 1
+                quiet_until = now + LISTEN_QUIET_SECONDS
                 with conn:
                     conn.execute(
-                        f"UPDATE {LISTEN_TABLE} SET replies=? WHERE listen_id=?",
-                        (json.dumps(replies), row["listen_id"]),
+                        f"UPDATE {LISTEN_TABLE} SET replies=?, quiet_until=? "
+                        f"WHERE listen_id=?",
+                        (json.dumps(replies), quiet_until, row["listen_id"]),
                     )
                 if all(replies.get(p) for p in expected):
-                    completed = self.finalize(row["listen_id"], expired=False)
+                    # The FINAL reply waits for the quiet window (quiescence
+                    # law, Evan 2026-12-02). But a listen whose expected set
+                    # is a single agent must still complete in-line — the
+                    # mark IS the silence, and deferring it to the sweeper
+                    # would leave single-agent listens hanging for a full
+                    # window with nobody left to speak.
+                    if len(expected) == 1 or now >= int(row["quiet_until"] or 0):
+                        completed = self.finalize(row["listen_id"], expired=False)
+                    # else: all-replied, but the quiet window is still open —
+                    # the sweeper (finalize_quiet) finalizes once it expires.
             return completed
         finally:
             conn.close()
+
+    def _touch_quiet_window(self, conn, row, now: int) -> None:
+        """Any expected-agent activity restarts the quiet window."""
+        try:
+            expected = json.loads(row["expected"])
+            replies = json.loads(row["replies"])
+            if not all(replies.get(p) for p in expected):
+                return  # quiet window only matters once everyone replied
+            with conn:
+                conn.execute(
+                    f"UPDATE {LISTEN_TABLE} SET quiet_until=? WHERE listen_id=?",
+                    (now + LISTEN_QUIET_SECONDS, row["listen_id"]),
+                )
+        except Exception:
+            logger.debug("listen quiet-window touch failed", exc_info=True)
 
     def finalize(self, listen_id: str, *, expired: bool) -> str:
         """Mark done; wake the AIC. Returns the listen_id."""
@@ -240,7 +291,10 @@ class ListenStore:
         return listen_id
 
     def finalize_expired(self, now: Optional[int] = None) -> list[str]:
-        """Finalize every active listen past its deadline."""
+        """Finalize every active listen past its deadline — plus every
+        all-replied listen whose quiet window has elapsed (quiescence law,
+        Evan 2026-12-02: completion requires ALL agents to go silent, not
+        merely to have posted once)."""
         now = int(time.time()) if now is None else int(now)
         conn = self._connect()
         try:
@@ -253,6 +307,37 @@ class ListenStore:
         finalized = []
         for row in rows:
             finalized.append(self.finalize(row["listen_id"], expired=True))
+        # Quiet window: all-replied AND silent for LISTEN_QUIET_SECONDS.
+        finalized.extend(self.finalize_quiet(now=now))
+        return finalized
+
+    def finalize_quiet(self, now: Optional[int] = None) -> list[str]:
+        """Finalize all-replied listens whose quiet window has elapsed.
+
+        ``mark_reply`` refuses to finalize while any expected agent may still
+        be processing; this sweep (run by the deadline sweeper loop) closes
+        those listens once total silence has held.
+        """
+        now = int(time.time()) if now is None else int(now)
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                f"SELECT * FROM {LISTEN_TABLE} WHERE status='active'"
+            ).fetchall()
+        finally:
+            conn.close()
+        finalized = []
+        for row in rows:
+            try:
+                expected = json.loads(row["expected"])
+                replies = json.loads(row["replies"])
+            except (TypeError, ValueError):
+                continue
+            if not expected or not all(replies.get(p) for p in expected):
+                continue
+            if now < int(row["quiet_until"] or 0):
+                continue  # window still open — agent activity may still land
+            finalized.append(self.finalize(row["listen_id"], expired=False))
         return finalized
 
     def maybe_bump_unanswered(self, now: Optional[int] = None) -> list[str]:
@@ -453,15 +538,34 @@ def maybe_process_complete(event, profile: Optional[str] = None) -> Optional[str
         # agent reaches the AIC as its own small wake — "<agent> replied to
         # topic: <message>" — not a digest. AIC's own turns never wake
         # (prof is only checked against the EXPECTED set).
-        try:
-            for row in store.active_for_topic(topic_key):
-                expected = json.loads(row["expected"])
-                if prof not in expected:
-                    continue
-                text = _latest_reply_text(prof, topic_key)
-                _wake_aic_for_reply(row, prof, text)
-        except Exception:
-            logger.debug("listen per-message wake failed", exc_info=True)
+        #
+        # FRESHNESS (Evan 2026-12-02: "It saw his previous turn end and
+        # triggered"). on_processing_complete fires for ANY turn ending in the
+        # topic, including one that was already running when the listen began.
+        # Such a turn cannot be a reply to the listen prompt, and counting it
+        # let a still-working agent close the listen. A reply only counts when
+        # the agent's latest assistant message post-dates the listen start.
+        rows = store.active_for_topic(topic_key)
+        fresh = []
+        for row in rows:
+            expected = json.loads(row["expected"])
+            if prof not in expected:
+                continue
+            text, ts = _latest_reply(prof, topic_key)
+            if ts and ts < int(row["created_at"] or 0):
+                logger.debug(
+                    "listen reply ignored: %s's latest message predates the "
+                    "listen (ts=%.0f created=%s) — stale turn end",
+                    prof, ts, row["created_at"],
+                )
+                continue
+            _wake_aic_for_reply(row, prof, text)
+            fresh.append(row)
+        if not fresh and rows:
+            # A stale turn end must not touch the reply marks at all — it is
+            # not a reply, and counting it closed the listen under a still-
+            # working agent (Evan 2026-12-02).
+            return None
         return store.mark_reply(topic_key, prof)
     except Exception:
         logger.warning("listen reply marking failed", exc_info=True)
@@ -531,16 +635,19 @@ def start_for_current_session(
         return None
 
 
-def _latest_reply_text(profile: str, topic_key: str) -> str:
-    """Best-effort: the agent's most recent reply text in this topic.
+def _latest_reply(profile: str, topic_key: str) -> tuple[str, float]:
+    """Best-effort: the agent's most recent reply text + its timestamp.
 
     Per-message wakes carry the message itself (Evan H6: small messages beat
     a digest), so read the last assistant turn out of the sender's own
     session DB — the same cross-profile read the wake resolver already does.
+    The timestamp matters for the freshness rule: a turn that ENDED after a
+    listen began may still be a turn that STARTED before it (Evan
+    2026-12-02: "It saw his previous turn end and triggered").
     """
     parts = topic_key.split(":")
     if len(parts) < 3:
-        return ""
+        return "", 0.0
     chat_id = parts[1]
     thread_id = ":".join(parts[2:]) if len(parts) > 2 else ""
     try:
@@ -548,21 +655,28 @@ def _latest_reply_text(profile: str, topic_key: str) -> str:
 
         db_path = get_profile_dir(profile) / "state.db"
         if not db_path.exists():
-            return ""
+            return "", 0.0
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
             row = conn.execute(
-                "SELECT m.content FROM messages m JOIN sessions s ON s.id=m.session_id "
+                "SELECT m.content, m.timestamp FROM messages m "
+                "JOIN sessions s ON s.id=m.session_id "
                 "WHERE s.chat_id=? AND (s.thread_id=? OR ?='') AND m.role='assistant' "
                 "ORDER BY m.id DESC LIMIT 1",
                 (chat_id, thread_id, thread_id),
             ).fetchone()
         finally:
             conn.close()
-        return (row[0] or "").strip() if row else ""
+        if not row:
+            return "", 0.0
+        try:
+            ts = float(row[1] or 0.0)
+        except (TypeError, ValueError):
+            ts = 0.0
+        return (row[0] or "").strip(), ts
     except Exception:
-        logger.debug("listen reply text read failed", exc_info=True)
-        return ""
+        logger.debug("listen reply read failed", exc_info=True)
+        return "", 0.0
 
 
 def _wake_aic_for_reply(row, profile: str, text: str) -> bool:
@@ -589,7 +703,19 @@ def _row_source(topic_key: str):
 
 
 def _send_wake(topic_key: str, aic: str, message: str) -> bool:
-    """Deliver a listen wake to ``aic`` inside ``topic_key``."""
+    """Deliver a listen wake to ``aic`` inside ``topic_key``.
+
+    No visible copy (Evan 2026-12-02, same law as mention wakes): the wake
+    body IS the agent's own reply, which the operator already saw posted in
+    this topic. The copy was the "[wintermute] neo replied to topic: …"
+    duplicate in the thread. A listen wake is same-topic by construction —
+    ``_wake_target`` builds the target from this topic — so the copy can never
+    carry information the operator lacks. Same-topic suppression in
+    ``send_cmd`` cannot do this by itself: the subprocess has no session
+    ContextVars (threads do not inherit them), so it declares the skip here
+    where the topology is known. Tells keep their copy — their body is a tool
+    call the user can see nowhere else.
+    """
     parts = topic_key.split(":")
     if len(parts) < 3:
         return False
@@ -607,6 +733,7 @@ def _send_wake(topic_key: str, aic: str, message: str) -> bool:
             capture_output=True,
             text=True,
             timeout=60,
+            env={**os.environ, "HERMES_SEND_SKIP_COPY": "1"},
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         logger.warning("listen wake to %s failed: %s", aic, exc)

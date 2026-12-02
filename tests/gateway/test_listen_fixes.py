@@ -13,7 +13,9 @@ This file covers:
 from __future__ import annotations
 
 import asyncio
+import time
 import time as _real_time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -163,7 +165,8 @@ class TestPerMessageWake:
         _start(store)  # aic=neo, expected=[gopher, zephyr]
         wakes = []
         with patch("gateway.listen.ListenStore", return_value=store), patch(
-            "gateway.listen._latest_reply_text", return_value="hello world"
+            "gateway.listen._latest_reply",
+            return_value=("hello world", time.time() + 10),
         ), patch(
             "gateway.listen._send_wake",
             side_effect=lambda tk, aic, msg: wakes.append((tk, aic, msg)) or True,
@@ -181,7 +184,7 @@ class TestPerMessageWake:
     def test_one_small_wake_per_message(self, store):
         _start(store)
         with patch("gateway.listen.ListenStore", return_value=store), patch(
-            "gateway.listen._latest_reply_text", return_value="hi"
+            "gateway.listen._latest_reply", return_value=("hi", time.time() + 10)
         ), patch("gateway.listen._send_wake", return_value=True) as wake:
             maybe_process_complete(_event(profile="gopher"), profile="gopher")
             maybe_process_complete(_event(profile="gopher"), profile="gopher")
@@ -192,7 +195,7 @@ class TestPerMessageWake:
     def test_aic_own_turn_never_wakes(self, store):
         _start(store)  # aic=neo
         with patch("gateway.listen.ListenStore", return_value=store), patch(
-            "gateway.listen._latest_reply_text", return_value="x"
+            "gateway.listen._latest_reply", return_value=("x", time.time() + 10)
         ), patch("gateway.listen._send_wake") as wake:
             maybe_process_complete(_event(profile="neo"), profile="neo")
         wake.assert_not_called()
@@ -200,7 +203,7 @@ class TestPerMessageWake:
     def test_unexpected_profile_never_wakes(self, store):
         _start(store)
         with patch("gateway.listen.ListenStore", return_value=store), patch(
-            "gateway.listen._latest_reply_text", return_value="x"
+            "gateway.listen._latest_reply", return_value=("x", time.time() + 10)
         ), patch("gateway.listen._send_wake") as wake:
             maybe_process_complete(_event(profile="wintermute"), profile="wintermute")
         wake.assert_not_called()
@@ -209,10 +212,39 @@ class TestPerMessageWake:
         _start(store)
         wakes = []
         with patch("gateway.listen.ListenStore", return_value=store), patch(
-            "gateway.listen._latest_reply_text", return_value=""
+            "gateway.listen._latest_reply", return_value=("", time.time() + 10)
         ), patch(
             "gateway.listen._send_wake",
             side_effect=lambda tk, aic, msg: wakes.append(msg) or True,
         ):
             maybe_process_complete(_event(profile="gopher"), profile="gopher")
         assert "(reply posted in the topic)" in wakes[0]
+
+
+class TestNoVisibleCopy:
+    """Evan 2026-12-02: the listen reply wake must not post a copy to the topic.
+
+    The wake body IS the agent's reply, already visible in the thread — the
+    copy was the "[wintermute] neo replied to topic: …" duplicate. Same law as
+    mention wakes (commit 0bf5bbd26); tells keep their copy because their body
+    is a tool call the user cannot see anywhere.
+    """
+
+    def test_send_wake_declares_skip_copy(self, monkeypatch):
+        import subprocess
+
+        from gateway import listen as ls
+
+        seen = {}
+
+        def fake_run(cmd, **kwargs):
+            seen["cmd"] = cmd
+            seen["env"] = kwargs.get("env") or {}
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        monkeypatch.setattr(ls, "_wake_target", lambda aic, source: "neo:telegram:1:6")
+        ok = ls._send_wake("telegram:1:6", "neo", "neo replied to topic:\n---\nhi\n---\nprompt")
+        assert ok is True
+        assert seen["env"].get("HERMES_SEND_SKIP_COPY") == "1"
+        assert seen["cmd"][:3] == ["hermes", "send", "-t"]
