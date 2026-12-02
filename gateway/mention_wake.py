@@ -259,6 +259,19 @@ def _dispatch_wake(
     # the target. This var survives the chain (dispatch -> -t process ->
     # detached -u copy) and the mirror block uses it as the source label.
     env.setdefault("HERMES_SEND_MIRROR_SOURCE", sender)
+    # Evan 2026-12-02: a MENTION wake never posts a visible copy.
+    #
+    # The target is built by _wake_target() from the SOURCE's own chat, so the
+    # wake body is the agent's message the user already sees in the topic — the
+    # copy is a duplicate of something on their screen. TELLS are the other
+    # channel and keep their mandatory copy (HERMES_SEND_FORCE_COPY wins).
+    #
+    # Declared here rather than derived in send_cmd._same_topic_wake() because
+    # that test can never match on this path: the outbound scan runs in a plain
+    # threading.Thread (gateway/run.py), where the session ContextVars are
+    # _UNSET, so _inject_session_context_env STRIPS HERMES_SESSION_* from the
+    # child env and _same_topic_wake sees no topic to compare.
+    env["HERMES_SEND_SKIP_COPY"] = "1"
     try:
         run = subprocess.run(
             ["hermes", "send", "-t", target, "--json", wrapped],

@@ -202,6 +202,53 @@ def test_dispatch_wake_injects_session_env_and_true_sender(monkeypatch):
     )
 
 
+def test_dispatch_wake_skips_visible_copy_with_no_session_context(monkeypatch):
+    """Evan 2026-12-02: a mention wake must NEVER post a visible copy.
+
+    The outbound scan runs in a plain ``threading.Thread`` (gateway/run.py), so
+    the session ContextVars are _UNSET and ``_inject_session_context_env``
+    strips HERMES_SESSION_* from the child env. ``_same_topic_wake`` in
+    send_cmd then has no topic to compare and returns False, so the copy posts
+    and the user sees a duplicate envelope in a topic where the original agent
+    message is already on screen.
+
+    The skip must therefore be DECLARED on this path, not derived — and it must
+    hold with NO session vars bound, which is the production shape. (The older
+    test above binds them explicitly and so masked this.)
+    """
+    import subprocess as sp
+
+    from gateway.mention_wake import _dispatch_wake
+
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["env"] = kwargs.get("env")
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"success": true, "status": "delivered"}',
+            stderr="",
+        )
+
+    monkeypatch.setattr(sp, "run", fake_run)
+    monkeypatch.setenv("USERNAME", "wintermute")
+
+    ok = _dispatch_wake(
+        "neo", "neo:telegram:-1004406953125:6",
+        "ping @neodaxbot", carry_content=True,
+    )
+
+    assert ok is True
+    env = captured["env"]
+    assert env.get("HERMES_SEND_SKIP_COPY") == "1", (
+        "mention wakes must declare the copy skip; _same_topic_wake cannot "
+        "match here because the session ContextVars are unset off-thread"
+    )
+    # Tell-path copy stays mandatory — force_copy wins over the skip in
+    # send_cmd, and `tell` never routes through _dispatch_wake.
+    assert env.get("HERMES_SEND_FORCE_COPY") is None
+
+
 def test_dispatch_wake_sender_falls_back_to_username(monkeypatch):
     """When no session user name exists, USERNAME is the sender identity."""
     import subprocess as sp
