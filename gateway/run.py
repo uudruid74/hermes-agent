@@ -11144,6 +11144,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanStartupSyncMixin, Ga
             # default profile needs the same whole-handler runtime scope as a
             # secondary profile: authorization and prompt rendering both run
             # before the narrower agent-turn scope is installed.
+            adapter._served_profile = self._active_profile_name()
             adapter.set_message_handler(self._primary_message_handler())
             adapter.set_fatal_error_handler(self._handle_adapter_fatal_error)
             adapter.set_session_store(self.session_store)
@@ -12576,6 +12577,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanStartupSyncMixin, Ga
                         del self._failed_platforms[platform]
                         continue
 
+                    adapter._served_profile = self._active_profile_name()
                     adapter.set_message_handler(self._primary_message_handler())
                     adapter.set_fatal_error_handler(self._handle_adapter_fatal_error)
                     adapter.set_session_store(self.session_store)
@@ -13517,6 +13519,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanStartupSyncMixin, Ga
         platform: Platform,
     ) -> None:
         """Install the profile-scoped handlers shared by startup and reconnect."""
+        adapter._served_profile = profile_name
         adapter.set_message_handler(self._make_profile_message_handler(profile_name))
         adapter.set_fatal_error_handler(
             self._make_profile_fatal_error_handler(profile_name, platform)

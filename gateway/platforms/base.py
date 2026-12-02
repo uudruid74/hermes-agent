@@ -2756,6 +2756,11 @@ class BasePlatformAdapter(ABC):
     # it) means EVERY platform adapter receives the injection, so profile
     # routing is platform-generic instead of Discord-only.
     gateway_runner = None  # type: ignore[assignment]  # set by gateway/run.py
+    # Profile this adapter serves, stamped by GatewayRunner at configure time
+    # (_configure_profile_adapter / primary loop). NEVER read from event
+    # metadata: SessionSource.profile is None on single-profile gateways
+    # (t_0d75958f — listen reply-marking dead in production).
+    _served_profile: Optional[str] = None
 
     def __init__(self, config: PlatformConfig, platform: Platform):
         self.config = config
@@ -4986,11 +4991,14 @@ class BasePlatformAdapter(ABC):
         # Phase 2 listen reply marking (t_4aacbaac step 6): every completed
         # agent turn in a shared chat counts as that profile replying to an
         # active listen (completion keys on on_processing_complete).
+        # The profile is the ADAPTER's own identity (stamped by GatewayRunner
+        # at configure time), never the event source's — SessionSource.profile
+        # is None on single-profile gateways (t_0d75958f).
         if hook_name == "on_processing_complete" and args:
             try:
                 from gateway.listen import maybe_process_complete
 
-                maybe_process_complete(args[0])
+                maybe_process_complete(args[0], profile=getattr(self, "_served_profile", None))
             except Exception:
                 logger.debug("listen reply marking failed", exc_info=True)
 

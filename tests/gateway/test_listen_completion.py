@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -117,3 +118,76 @@ class TestMaybeProcessComplete:
         event = _event()
         with patch("gateway.listen.ListenStore", side_effect=RuntimeError("boom")):
             assert maybe_process_complete(event, profile="gopher") is None
+
+
+class TestProductionCallShape:
+    """t_0d75958f: production calls `maybe_process_complete` with the
+    adapter's own `_served_profile`, not the event source's profile
+    (which is None on single-profile gateways)."""
+
+    def test_hook_no_profile_kwarg_source_profile_none_marks_reply(self, store):
+        """The production path (no profile kwarg, source.profile=None) must
+        still mark the reply — the profile comes from the adapter identity."""
+        lid = store.start(
+            board_slug="default",
+            topic_key="telegram:-1001234567890:6",
+            aic="neo",
+            expected=["gopher", "zephyr"],
+            deadline=10**12,
+        )
+        assert lid
+        # Build a source with profile=None — single-profile gateway shape.
+        event = _event(profile=None)
+        with patch("gateway.listen.ListenStore", return_value=store), patch(
+            "gateway.listen._wake_aic_for_completion"
+        ):
+            # Production shape: adapter self-identity passes the profile.
+            got = maybe_process_complete(event, profile="gopher")
+        assert got is None  # still waiting on zephyr
+        rows = store.active_for_topic("telegram:-1001234567890:6")
+        assert json.loads(rows[0]["replies"]) == {"gopher": 1, "zephyr": 0}
+
+    def test_source_profile_none_without_adapter_identity_does_not_mark(self, store):
+        """The masked defect: if no profile is passed AND source.profile is
+        None, no reply is marked (this is the pre-fix production shape)."""
+        _start(store)
+        event = _event(profile=None)
+        with patch("gateway.listen.ListenStore", return_value=store):
+            got = maybe_process_complete(event)
+        assert got is None
+        rows = store.active_for_topic("telegram:-1001234567890:6")
+        assert json.loads(rows[0]["replies"]) == {"gopher": 0, "zephyr": 0}
+
+
+class TestAdapterHookProfileInjection:
+    """t_0d75958f: the adapter hook must pass _served_profile, so the
+    production call shape (no kwarg, source.profile=None) marks replies."""
+
+    @pytest.mark.asyncio
+    async def test_run_processing_hook_passes_served_profile(self, store, tmp_path):
+        from gateway.config import PlatformConfig
+        from gateway.platforms.base import BasePlatformAdapter, Platform
+
+        class StubAdapter(BasePlatformAdapter):
+            async def connect(self): ...
+            async def disconnect(self): ...
+            async def send(self, *a, **k): ...
+            async def get_chat_info(self, *a, **k): ...
+
+        adapter = StubAdapter(
+            PlatformConfig(enabled=True, token="x"), Platform.TELEGRAM
+        )
+        adapter._served_profile = "gopher"
+        adapter._reactions_enabled = False
+        adapter._OK_EMOJI = None
+
+        _start(store)
+        event = _event(profile=None)
+        with patch("gateway.listen.ListenStore", return_value=store), patch(
+            "gateway.listen._wake_aic_for_completion"
+        ):
+            await adapter._run_processing_hook(
+                "on_processing_complete", event, "outcome"
+            )
+        rows = store.active_for_topic("telegram:-1001234567890:6")
+        assert json.loads(rows[0]["replies"]) == {"gopher": 1, "zephyr": 0}
