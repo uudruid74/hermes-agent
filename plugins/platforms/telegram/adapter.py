@@ -4840,6 +4840,18 @@ class TelegramAdapter(BasePlatformAdapter):
         if not self._bot:
             return SendResult(success=False, error="Not connected")
 
+        # Phase 2 outbound, streaming path (Evan 2026-12-02). send() already
+        # translates profile names → wire handles, but a streamed reply is
+        # delivered by EDITING the preview, never by send() — so every
+        # streamed '@wintermute' reached Telegram as literal text with no live
+        # mention behind it. Translating here covers _try_edit_rich and
+        # _edit_overflow_split too (both are only reached from this method).
+        # Idempotent: the regex matches profile names, and a wire handle is
+        # never a profile name, so repeat edits during streaming are safe.
+        from gateway.mention_aliases import to_platform_wire
+
+        content = to_platform_wire(content)
+
         # Rich finalize (Bot API 10.1): when the completed content has
         # constructs the legacy MarkdownV2 edit degrades (tables → bullet
         # lists, task lists, <details>, block math) and rich is available,

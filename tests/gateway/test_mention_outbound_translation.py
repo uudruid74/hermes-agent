@@ -132,6 +132,52 @@ class TestTelegramAdapterSend:
         assert adapter._bot.send_message.call_args.kwargs["text"] == "plain text"
 
 
+class TestTelegramAdapterEditTranslates:
+    """Evan 2026-12-02: streamed replies are delivered by EDITING the preview.
+
+    ``send()`` translated; ``edit_message()`` did not, so every streamed
+    '@wintermute' reached Telegram as literal text with no live mention behind
+    it. The pre-existing coverage tested ``to_platform_wire`` in isolation and
+    ``send()`` only — the call site that actually carries streamed replies was
+    never exercised, which is why the suite stayed green while the wire output
+    was wrong.
+    """
+
+    def _make_adapter(self):
+        adapter = TelegramAdapter(PlatformConfig(enabled=True, token="***"))
+        adapter._bot = MagicMock()
+        adapter._bot.edit_message_text = AsyncMock(return_value=True)
+        adapter._bot.send_message = AsyncMock(return_value=MagicMock(message_id=7))
+        adapter._rich_eligible = lambda *a, **k: False
+        adapter.format_message = lambda content: content
+        adapter.truncate_message = lambda formatted, maxl, len_fn=...,: [formatted]
+        adapter._metadata_thread_id = lambda metadata: None
+        adapter._metadata_reply_to_message_id = lambda metadata: None
+        adapter._is_private_dm_topic_send = lambda *a, **k: False
+        adapter._should_thread_reply = lambda *a: False
+        adapter._reply_to_mode = "off"
+        adapter._thread_kwargs_for_send = lambda *a, **k: {}
+        adapter._link_preview_kwargs = lambda: {}
+        adapter._notification_kwargs = lambda metadata: {}
+        return adapter
+
+    @pytest.mark.asyncio
+    async def test_edit_translates_before_wire(self):
+        adapter = self._make_adapter()
+        with patch(
+            "gateway.mention_aliases.to_platform_wire",
+            side_effect=lambda text: text.replace("@neo", "@neodaxbot"),
+        ) as spy:
+            await adapter.edit_message("-100123", "42", "@neo — ack")
+
+        spy.assert_called_once_with("@neo — ack")
+        sent = adapter._bot.edit_message_text.call_args
+        assert sent is not None, "legacy edit path must reach the wire"
+        assert sent.kwargs["text"] == "@neodaxbot — ack", (
+            "the streamed edit must carry the wire handle, not the profile name"
+        )
+
+
 class TestSendMessageToolTelegram:
     @pytest.mark.asyncio
     async def test_send_telegram_translates(self):
