@@ -125,6 +125,31 @@ def fire_mention_wakes(
     return []
 
 
+def _reply_handle(sender: str) -> str:
+    """Wire handle for the wake envelope (``@bot`` when known, else the name).
+
+    The target replies by @-mentioning, so the envelope must name the handle it
+    can actually type. Falls back to the plain name so it never invents one.
+    """
+    try:
+        from gateway.mention_aliases import load_registry
+
+        handle = load_registry().handle_for(sender)
+    except Exception:
+        handle = None
+    return f"@{handle}" if handle else sender
+
+
+def _sender_name(event) -> Optional[str]:
+    """Display name of the sender (human or agent), for the envelope.
+
+    Accepts either a MessageEvent (``.source.user_name``) or a bare source
+    object (``.user_name``) — the outbound scanner passes the source directly.
+    """
+    src = getattr(event, "source", None) or event
+    return (getattr(src, "user_name", None) or "").strip() or None
+
+
 def fire_agent_output_mention_wakes(
     text: Optional[str],
     source,
@@ -171,7 +196,9 @@ def fire_agent_output_mention_wakes(
         target = _wake_target(profile, source)
         if not target:
             continue
-        if _dispatch_wake(profile, target, text, carry_content=True):
+        if _dispatch_wake(
+            profile, target, text, carry_content=True, sender_name=_sender_name(source)
+        ):
             woken.append(profile)
     return woken
 
@@ -182,35 +209,35 @@ def _dispatch_wake(
     text: str,
     *,
     carry_content: bool = False,
+    sender_name: Optional[str] = None,
 ) -> bool:
     """Deliver the mention wake via the verified ``hermes send -t`` path.
 
-    The wake is a TURN TRIGGER, not a delivery. For INBOUND wakes (a human's
-    message) the mentioned agent already receives the message through topic
-    routing (Evan 2026-12-01: "Agents already get the message when mentioned,
-    so don't resend it via tell"), so the payload carries NO message content —
-    resending it duplicated every mentioned message across sessions and chat
-    copies. The nudge names the sender so the agent knows what to look for.
+    INBOUND wakes (a human's mention) are a NO-OP: Telegram already delivered
+    the message to the agent, and any payload we invent would wrap the user's
+    text ("X mentioned you in this topic…") — forbidden (Evan 2026-12-02:
+    "Do not wrap my messages", "Do not touch the user messages at all").
 
-    For OUTBOUND wakes (an AGENT's output, ``carry_content=True``) the target
-    can NEVER see the original: Telegram's anti-loop rule never delivers one
-    bot's message to another bot. The payload therefore carries the full
-    message text. The envelope prefix keeps the scanner from re-firing
-    mentions quoted inside it.
+    OUTBOUND wakes (an AGENT's output, ``carry_content=True``) are the ONLY
+    live wake, and they MUST carry an envelope. Telegram never delivers one
+    bot's message to another bot, so the target has no other channel: without
+    an envelope it cannot know WHO sent it or HOW to respond (Evan 2026-12-02:
+    "your domain was agent->agent wakes and I told you that the envelope was
+    needed"). The envelope names the sender and instructs the reply by mention.
     """
-    sender = (os.environ.get("USERNAME") or "gateway").strip()
+    sender = sender_name or (os.environ.get("USERNAME") or "gateway").strip()
     if carry_content:
-        # Agent→agent wake (Evan 2026-12-02): the ONLY wake we send. Telegram
-        # never delivers one bot's message to another bot, so this is the
-        # target's sole channel — it carries the agent's own text verbatim.
-        # No envelope, no nudge, no reply directive, no invented identity:
-        # "Do not touch the user messages", "No reply directive", "You will
-        # not add my name anywhere."
-        wrapped = text
+        who = _reply_handle(sender)
+        wrapped = (
+            f"Incoming message from {who} follows:\n"
+            "---\n"
+            f"{text}\n"
+            "---\n"
+            f"Reply by mentioning {who} in your response."
+        )
     else:
         # Inbound (a human's mention): NO-OP by design — Telegram already
-        # delivered the message. This branch is unreachable (fire_mention_wakes
-        # returns []); kept empty rather than building any wrapper.
+        # delivered the message. Unreachable (fire_mention_wakes returns []).
         wrapped = ""
     try:
         run = subprocess.run(

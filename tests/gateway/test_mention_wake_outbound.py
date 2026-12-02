@@ -28,12 +28,13 @@ REGISTRY = AliasRegistry(
 )
 
 
-def _source(chat_type="group", thread_id="6"):
+def _source(chat_type="group", thread_id="6", user_name="Wintermute"):
     return SimpleNamespace(
         platform="telegram",
         chat_id="-1004406953125",
         chat_type=chat_type,
         thread_id=thread_id,
+        user_name=user_name,
     )
 
 
@@ -48,8 +49,8 @@ def _patched_registry():
 def test_outbound_wakes_other_profile_carrying_content(monkeypatch):
     calls = []
 
-    def fake_dispatch(profile, target, text, *, carry_content=False):
-        calls.append((profile, target, text, carry_content))
+    def fake_dispatch(profile, target, text, *, carry_content=False, sender_name=None):
+        calls.append((profile, target, text, carry_content, sender_name))
         return True
 
     monkeypatch.setattr("gateway.mention_wake._dispatch_wake", fake_dispatch)
@@ -58,18 +59,19 @@ def test_outbound_wakes_other_profile_carrying_content(monkeypatch):
             "ping @neodaxbot please ack", _source(), self_profile="wintermute", limiter=_limiter()
         )
     assert woken == ["neo"]
-    profile, target, text, carry = calls[0]
+    profile, target, text, carry, sender = calls[0]
     assert profile == "neo"
     assert target == "neo:telegram:-1004406953125:6"
     assert carry is True, "outbound wakes must carry content — the target cannot see bot text"
     assert "@neodaxbot" in text
+    assert sender == "Wintermute", "the envelope needs the sender's name"
 
 
 def test_outbound_never_wakes_self(monkeypatch):
     calls = []
     monkeypatch.setattr(
         "gateway.mention_wake._dispatch_wake",
-        lambda p, t, text, *, carry_content=False: calls.append(p) or True,
+        lambda p, t, text, *, carry_content=False, sender_name=None: calls.append(p) or True,
     )
     with _patched_registry():
         woken = fire_agent_output_mention_wakes(
@@ -83,7 +85,7 @@ def test_outbound_skips_envelope_text(monkeypatch):
     calls = []
     monkeypatch.setattr(
         "gateway.mention_wake._dispatch_wake",
-        lambda p, t, text, *, carry_content=False: calls.append(p) or True,
+        lambda p, t, text, *, carry_content=False, sender_name=None: calls.append(p) or True,
     )
     with _patched_registry():
         woken = fire_agent_output_mention_wakes(
@@ -106,7 +108,7 @@ def test_outbound_rate_limited_per_topic_profile(monkeypatch):
     calls = []
     monkeypatch.setattr(
         "gateway.mention_wake._dispatch_wake",
-        lambda p, t, text, *, carry_content=False: calls.append(p) or True,
+        lambda p, t, text, *, carry_content=False, sender_name=None: calls.append(p) or True,
     )
     limiter = MentionWakeLimiter(min_interval=60.0)
     with _patched_registry():
