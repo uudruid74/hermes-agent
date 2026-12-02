@@ -228,12 +228,18 @@ def _dispatch_wake(
     sender = sender_name or (os.environ.get("USERNAME") or "gateway").strip()
     if carry_content:
         who = _reply_handle(sender)
+        # Evan 2026-12-02: the reply line is a CONDITION, never a command.
+        # "Reply by mentioning X in your response." read as an order, so every
+        # wake drew a reply and the agents echoed each other — the same loop we
+        # already fixed in `tell` ("If a reply is required, use 'tell' with
+        # agent='X'."). Copy that pattern: conditional, no trailing imperative.
+        # The sanitizer's relay regexes recognise this shape — change both.
         wrapped = (
             f"Incoming message from {who} follows:\n"
             "---\n"
             f"{text}\n"
             "---\n"
-            f"Reply by mentioning {who} in your response."
+            f"If a reply is required, mention {who}."
         )
     else:
         # Inbound (a human's mention): NO-OP by design — Telegram already

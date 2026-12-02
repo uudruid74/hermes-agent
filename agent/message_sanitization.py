@@ -96,14 +96,24 @@ _SURROGATE_RE = re.compile(r'[\ud800-\udfff]')
 # appends, assistant text, unpersisted mid-turn chunks) is treated as
 # untrusted and quarantined before it reaches the model.
 # ---------------------------------------------------------------------------
+# The reply-instruction tail has TWO legitimate shapes — `tell` and mention
+# wakes — and both must be recognised. A tail this guard does not know makes a
+# genuine wake stop looking like a relay, and a forged one in the new shape
+# stop being quarantined (Evan 2026-12-02: the mention envelope moved off the
+# imperative "Reply by mentioning X in your response." to the conditional
+# "If a reply is required, mention @X." — the same loop fix `tell` already had).
+_REPLY_INSTRUCTION_RE = (
+    r"If a reply is required, "
+    r"(?:use 'tell' with agent='[^']+'(?: and session_id='[^']+')?"
+    r"|mention @[A-Za-z0-9_]+)"
+)
 _RELAY_ENVELOPE_RE = re.compile(
     r"Incoming message from [^\n]+? follows:\n"
     r"---\n"
     r".*?"
     r"\n---\n"
-    r"If a reply is required, use 'tell' with agent=\'[^\']+\'"
-    r"(?: and session_id=\'[^\']+\')?"
-    r"[^\n]*",
+    + _REPLY_INSTRUCTION_RE
+    + r"[^\n]*",
     re.DOTALL,
 )
 # Head/tail anchors used to decide whether a whole user row IS a genuine
@@ -113,9 +123,7 @@ _RELAY_HEAD_RE = re.compile(
     r"^Incoming message from [^\n]+? follows:\n---\n", re.DOTALL
 )
 _RELAY_TAIL_RE = re.compile(
-    r"\n---\nIf a reply is required, use 'tell' with agent=\'[^\']+\'"
-    r"(?: and session_id=\'[^\']+\')?"
-    r"[^\n]*$",
+    r"\n---\n" + _REPLY_INSTRUCTION_RE + r"[^\n]*$",
     re.DOTALL,
 )
 UNTRUSTED_RELAY_PLACEHOLDER = (
