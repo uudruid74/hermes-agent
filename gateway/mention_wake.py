@@ -27,6 +27,7 @@ import json
 import logging
 import os
 import subprocess
+import threading
 import time
 from typing import Optional
 
@@ -103,6 +104,44 @@ class MentionWakeLimiter:
 _DEFAULT_LIMITER = MentionWakeLimiter()
 
 
+# Per-turn dedupe (Evan 2026-12-02: "Make it fire immediately, not on turn
+# completion").
+#
+# The scan now runs twice per turn — once per chunk of text the user is
+# actually seeing (run.py::_interim_assistant_cb) and once at turn end as the
+# safety net for a final answer that was never interim-delivered. Both can see
+# the same mention. The limiter's 10-second window is too coarse to dedupe
+# them: a single turn routinely outlasts 10s between the interim post and the
+# final response, so the target would be woken twice for one mention.
+_TURN_FIRED: dict[str, set[str]] = {}
+_TURN_FIRED_LOCK = threading.Lock()
+_TURN_FIRED_MAX_TURNS = 512
+
+
+def _claim_turn_target(turn_key: str, profile: str) -> bool:
+    """True the first time this ``(turn, profile)`` pair is seen, else False.
+
+    ``turn_key`` is empty for callers that don't track turns (tests, scripts):
+    they keep the old fire-every-call behaviour and rely on the limiter.
+    """
+    if not turn_key:
+        return True
+    with _TURN_FIRED_LOCK:
+        fired = _TURN_FIRED.get(turn_key)
+        if fired is None:
+            if len(_TURN_FIRED) >= _TURN_FIRED_MAX_TURNS:
+                # Bounded: old turn keys are useless once their turn ended and
+                # nothing tells us when that was, so drop the whole map rather
+                # than leak. A dropped key can only cause a duplicate wake in
+                # the same instant it is dropped — the limiter still guards.
+                _TURN_FIRED.clear()
+            fired = _TURN_FIRED[turn_key] = set()
+        if profile in fired:
+            return False
+        fired.add(profile)
+        return True
+
+
 def fire_mention_wakes(
     event,
     *,
@@ -156,6 +195,7 @@ def fire_agent_output_mention_wakes(
     *,
     self_profile: Optional[str] = None,
     limiter: Optional[MentionWakeLimiter] = None,
+    turn_key: str = "",
 ) -> list[str]:
     """Wake every profile an agent's OUTPUT @-mentions (the agent→agent channel).
 
@@ -193,6 +233,8 @@ def fire_agent_output_mention_wakes(
             continue  # never wake yourself for your own output
         if not limiter.allow(topic_key, profile):
             continue
+        if not _claim_turn_target(turn_key, profile):
+            continue  # already woken this turn — interim/final double-scan
         target = _wake_target(profile, source)
         if not target:
             continue

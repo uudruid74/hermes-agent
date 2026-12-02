@@ -143,6 +143,28 @@ def test_run_py_outbound_scan_is_wired():
     assert 'name="mention-wake-outbound"' in src
 
 
+def test_run_py_outbound_scan_fires_at_post_time_not_turn_end():
+    """Evan 2026-12-02: "Make it fire immediately, not on turn completion."
+
+    Turn-end-only scanning made wake latency equal to whatever work the sender
+    still had left: a mention already on screen waited 2m14s behind a sleep and
+    a handful of tool calls. The interim callback is the moment text reaches the
+    user, so the scan must be in it — and the turn-end call must survive as the
+    safety net for a final answer that was never interim-delivered.
+    """
+    src = _read("/home/ekl/.hermes/hermes-agent/gateway/run.py")
+    interim = src.split("def _interim_assistant_cb", 1)
+    assert len(interim) == 2, "interim assistant callback not found"
+    head = interim[1].split("def ", 1)[0]
+    assert "_fire_mention_scan(text)" in head, (
+        "the mention scan must run when interim text is posted; turn-end only "
+        "delays the wake by the sender's remaining work"
+    )
+    assert "_fire_mention_scan(final_response)" in src, (
+        "the turn-end scan must remain as the safety net for non-interim finals"
+    )
+
+
 def test_listen_prompt_posts_to_session_chat():
     src = _read("/home/ekl/.hermes/hermes-agent/tools/set_session_tool.py")
     assert "_post_listen_prompt(agent, listen)" in src, "the listen prompt must go out to the channel as a regular message (Evan: 'the prompt parameter is the message that is supposed to go out')"
@@ -247,6 +269,55 @@ def test_dispatch_wake_skips_visible_copy_with_no_session_context(monkeypatch):
     # Tell-path copy stays mandatory — force_copy wins over the skip in
     # send_cmd, and `tell` never routes through _dispatch_wake.
     assert env.get("HERMES_SEND_FORCE_COPY") is None
+
+
+def test_turn_key_dedupes_interim_then_final_scan(monkeypatch):
+    """Evan 2026-12-02: fire at POST time, and only once per turn.
+
+    The scan now runs on every chunk of text the user sees AND at turn end, so
+    the same mention reaches it twice. The 10s limiter cannot dedupe that (a
+    turn routinely outlasts 10s between the interim post and the final answer),
+    so the turn key must.
+    """
+    from types import SimpleNamespace
+
+    import gateway.mention_wake as mw
+
+    calls: list[tuple[str, str]] = []
+
+    def fake_dispatch(profile, target, text, **kwargs):
+        calls.append((profile, target))
+        return True
+
+    monkeypatch.setattr(mw, "_dispatch_wake", fake_dispatch)
+
+    # Fresh limiter with no window so it can never be what suppresses the dup.
+    limiter = mw.MentionWakeLimiter(min_interval=0.0)
+    src = SimpleNamespace(
+        platform="telegram", chat_id="-1004406953125", thread_id="6",
+        chat_type="group", user_name="wintermute",
+    )
+    text = "@neodaxbot — post-time scan test"
+
+    with _patched_registry():
+        first = mw.fire_agent_output_mention_wakes(
+            text, src, self_profile="wintermute", limiter=limiter,
+            turn_key="sess:7",
+        )
+        second = mw.fire_agent_output_mention_wakes(
+            text, src, self_profile="wintermute", limiter=limiter,
+            turn_key="sess:7",
+        )
+        # A new turn may wake the same profile again.
+        third = mw.fire_agent_output_mention_wakes(
+            text, src, self_profile="wintermute", limiter=limiter,
+            turn_key="sess:8",
+        )
+
+    assert first == ["neo"], "the mention must wake on the first scan of a turn"
+    assert second == [], "the turn-end safety net must not re-wake the same turn"
+    assert third == ["neo"], "a later turn must be able to wake the profile again"
+    assert len(calls) == 2
 
 
 def test_dispatch_wake_sender_falls_back_to_username(monkeypatch):

@@ -4542,9 +4542,44 @@ class TurnRunner:
                 if ctx._run_still_current():
                     _stts_consumer_ref.on_delta(text)
 
+        # One turn, one dedupe key: the interim scan below and the turn-end
+        # safety net both see the same mention, and only one may wake it.
+        _mention_turn_key = f"{ctx.session_key or ''}:{ctx.run_generation}"
+
+        def _fire_mention_scan(text: str) -> None:
+            """Wake every agent this text @-mentions. Off-thread, never raises.
+
+            Called when text reaches the user — mid-turn from
+            ``_interim_assistant_cb`` and once at turn end. Firing at POST time
+            is the point (Evan 2026-12-02): the turn-end-only scan made wake
+            latency equal to however much work the sender still had to do. A
+            mention whose text was already on screen waited 2m14s behind a
+            sleep plus diagnostics.
+            """
+            if not text:
+                return
+            try:
+                from gateway.mention_wake import fire_agent_output_mention_wakes
+
+                threading.Thread(
+                    target=fire_agent_output_mention_wakes,
+                    args=(text, ctx.source),
+                    kwargs={
+                        "self_profile": self._runner._active_profile_name(),
+                        "turn_key": _mention_turn_key,
+                    },
+                    daemon=True,
+                    name="mention-wake-outbound",
+                ).start()
+            except Exception:
+                logger.debug("outbound mention wake scan failed", exc_info=True)
+
         def _interim_assistant_cb(text: str, *, already_streamed: bool = False) -> None:
             if not ctx._run_still_current():
                 return
+            # This is text the user can already see, so it is the moment the
+            # mention is live — scan here, not whenever the turn happens to end.
+            _fire_mention_scan(text)
             display_text = text
             if _stream_consumer is not None:
                 if already_streamed:
@@ -5734,18 +5769,10 @@ class TurnRunner:
         # target cannot see the original). Off-thread: the wake shells out to
         # `hermes send` and must never delay the reply path.
         if final_response:
-            try:
-                from gateway.mention_wake import fire_agent_output_mention_wakes
-
-                threading.Thread(
-                    target=fire_agent_output_mention_wakes,
-                    args=(final_response, ctx.source),
-                    kwargs={"self_profile": self._runner._active_profile_name()},
-                    daemon=True,
-                    name="mention-wake-outbound",
-                ).start()
-            except Exception:
-                logger.debug("outbound mention wake scan failed", exc_info=True)
+            # Safety net only: text that was never interim-delivered (a plain
+            # final answer with no tool call after it). The dedupe key makes a
+            # mention already woken at post time a no-op here.
+            _fire_mention_scan(final_response)
 
         return {
             "final_response": final_response,
