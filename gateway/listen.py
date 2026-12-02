@@ -30,6 +30,26 @@ LISTEN_TABLE = "listen_state"
 
 _SHARED_CHAT_TYPES = {"group", "supergroup", "channel"}
 
+# Evan: the deadline is the quiet-topic backstop for agents that never reply,
+# AND the absolute timeout that must never leave the listener's tool calls
+# turned off forever ("we should have an absolute timeout so that the listener
+# doesn't have their tool calls turned off forever").
+LISTEN_DEADLINE_SECONDS = 900  # 15 minutes
+
+# Early bump: a mentioned agent that has NOT replied by this fraction of the
+# deadline gets one "send a summary of your work to the AIC via @-mention"
+# nudge. Fires once per listen per agent (Evan 2026-12-02: "if we detect no
+# response from an agent ... bump the agent via a prompt to send a summary of
+# completed work back to the agent in charge via mention").
+LISTEN_BUMP_FRACTION = 0.5
+
+_BUMP_PROMPT = (
+    "Listen nudge: you were mentioned in a listen prompt and have not replied "
+    "yet. If you have completed work or have a status, send a summary to the "
+    "agent in charge by @-mentioning them in the topic. If you are still "
+    "working, say so — the listener will otherwise move on without you."
+)
+
 _LISTEN_COMPLETE_PROMPT = (
     "Listen complete. Review your goals and evaluate responses to minimize "
     "work. If no consensus has been reached, use a new listen prompt."
@@ -102,6 +122,17 @@ class ListenStore:
                     )
                     """
                 )
+                # Columns added after the original deployment (bump tracking).
+                # ALTER TABLE ... ADD COLUMN is a no-op when the column already
+                # exists; the try/except keeps older DBs working.
+                for _ddl in (
+                    f"ALTER TABLE {LISTEN_TABLE} ADD COLUMN bumped TEXT NOT NULL DEFAULT '[]'",
+                    f"ALTER TABLE {LISTEN_TABLE} ADD COLUMN deadline_seconds INTEGER NOT NULL DEFAULT {LISTEN_DEADLINE_SECONDS}",
+                ):
+                    try:
+                        conn.execute(_ddl)
+                    except sqlite3.OperationalError:
+                        pass
         finally:
             conn.close()
 
@@ -113,6 +144,7 @@ class ListenStore:
         aic: str,
         expected: list[str],
         deadline: int,
+        deadline_seconds: int = LISTEN_DEADLINE_SECONDS,
     ) -> str:
         listen_id = uuid.uuid4().hex[:12]
         replies = {p: 0 for p in expected}
@@ -122,7 +154,8 @@ class ListenStore:
                 conn.execute(
                     f"INSERT INTO {LISTEN_TABLE} "
                     "(listen_id, board_slug, topic_key, aic, expected, replies, "
-                    " deadline, status, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                    " deadline, status, created_at, bumped, deadline_seconds) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         listen_id,
                         board_slug,
@@ -133,6 +166,8 @@ class ListenStore:
                         deadline,
                         "active",
                         int(time.time()),
+                        "[]",
+                        int(deadline_seconds),
                     ),
                 )
         finally:
@@ -210,6 +245,69 @@ class ListenStore:
         for row in rows:
             finalized.append(self.finalize(row["listen_id"], expired=True))
         return finalized
+
+    def maybe_bump_unanswered(self, now: Optional[int] = None) -> list[str]:
+            """Nudge mentioned agents that have not replied by the bump point.
+
+            One nudge per agent per listen (tracked in ``bumped``). Runs from the
+            deadline sweeper. Returns the list of bumped profile names.
+            """
+            now = int(time.time()) if now is None else int(now)
+            conn = self._connect()
+            bumped_all: list[str] = []
+            try:
+                rows = conn.execute(
+                    f"SELECT * FROM {LISTEN_TABLE} WHERE status='active'",
+                ).fetchall()
+                for row in rows:
+                    expected = json.loads(row["expected"])
+                    replies = json.loads(row["replies"])
+                    deadline_s = int(row["deadline_seconds"] or LISTEN_DEADLINE_SECONDS)
+                    # Derive the bump point from the DEADLINE (deadline - half the
+                    # window), not created_at: callers may pass a synthetic
+                    # deadline, and the invariant is "half the window before it
+                    # expires", which stays true regardless of the wall clock.
+                    bump_at = int(row["deadline"]) - int(deadline_s * LISTEN_BUMP_FRACTION)
+                    if now < bump_at:
+                        continue
+                    try:
+                        bumped = json.loads(row["bumped"] or "[]")
+                    except (TypeError, ValueError):
+                        bumped = []
+                    for prof in expected:
+                        if replies.get(prof) or prof in bumped:
+                            continue
+                        target = _wake_target(prof, _row_source(row["topic_key"]))
+                        if not target:
+                            continue
+                        try:
+                            run = subprocess.run(
+                                ["hermes", "send", "-t", target, "--json", _BUMP_PROMPT],
+                                capture_output=True,
+                                text=True,
+                                timeout=60,
+                            )
+                        except (OSError, subprocess.TimeoutExpired) as exc:
+                            logger.warning("listen bump to %s failed: %s", prof, exc)
+                            continue
+                        if run.returncode != 0:
+                            logger.warning(
+                                "listen bump to %s failed (exit %d): %s",
+                                prof,
+                                run.returncode,
+                                (run.stderr or run.stdout or "")[-300:],
+                            )
+                            continue
+                        bumped.append(prof)
+                        bumped_all.append(prof)
+                    with conn:
+                        conn.execute(
+                            f"UPDATE {LISTEN_TABLE} SET bumped=? WHERE listen_id=?",
+                            (json.dumps(bumped), row["listen_id"]),
+                        )
+            finally:
+                conn.close()
+            return bumped_all
 
 
 def _wake_aic_for_completion(row, *, expired: bool) -> None:
@@ -317,8 +415,9 @@ def maybe_process_complete(event, profile: Optional[str] = None) -> Optional[str
 # Production wiring (2026-12-01, Zephyr review findings 1-3)
 # ---------------------------------------------------------------------------
 
-# Evan: the deadline is the quiet-topic backstop for agents that never reply.
-LISTEN_DEADLINE_SECONDS = 900  # 15 minutes
+# LISTEN_DEADLINE_SECONDS / LISTEN_BUMP_FRACTION / _BUMP_PROMPT are defined
+# at module top: ListenStore.start() uses LISTEN_DEADLINE_SECONDS as a default
+# argument, which is evaluated at class-definition time.
 
 _LISTEN_REPLY_PROMPT = (
     "No action required unless a correction should be stated, which should "
@@ -418,6 +517,20 @@ def _wake_aic_for_reply(row, profile: str, text: str) -> bool:
     return _send_wake(row["topic_key"], row["aic"], message)
 
 
+def _row_source(topic_key: str):
+    """Rebuild a minimal source object from a stored topic_key."""
+    parts = topic_key.split(":")
+    if len(parts) < 2:
+        return None
+    platform, chat_id = parts[0], parts[1]
+    thread_id = ":".join(parts[2:]) if len(parts) > 2 else ""
+    return type(
+        "Source",
+        (),
+        {"platform": platform, "chat_id": chat_id, "thread_id": thread_id or None},
+    )()
+
+
 def _send_wake(topic_key: str, aic: str, message: str) -> bool:
     """Deliver a listen wake to ``aic`` inside ``topic_key``."""
     parts = topic_key.split(":")
@@ -452,6 +565,15 @@ def _send_wake(topic_key: str, aic: str, message: str) -> bool:
     return True
 
 
+def maybe_bump_unanswered(now: Optional[int] = None) -> list[str]:
+    """Module-level wrapper for the deadline sweeper (never raises)."""
+    try:
+        return ListenStore().maybe_bump_unanswered(now=now)
+    except Exception:
+        logger.warning("listen bump sweep failed", exc_info=True)
+        return []
+
+
 async def finalize_expired_forever(interval_s: float = 60.0) -> None:
     """Deadline sweeper (finding 2: finalize_expired was dead code).
 
@@ -466,6 +588,9 @@ async def finalize_expired_forever(interval_s: float = 60.0) -> None:
             finalized = ListenStore().finalize_expired()
             if finalized:
                 logger.info("listen deadline sweep finalized %d listen(s)", len(finalized))
+            bumped = maybe_bump_unanswered()
+            if bumped:
+                logger.info("listen sweep bumped %d silent agent(s): %s", len(bumped), ", ".join(bumped))
         except asyncio.CancelledError:
             raise
         except Exception:

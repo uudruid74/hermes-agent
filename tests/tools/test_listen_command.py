@@ -1,8 +1,8 @@
 """Phase 2 step 5: the ``listen`` command on the session tool.
 
 Covers validation (must mention another agent; self-mention is an error
-listing known profiles), AIC storage on the project/board record, and the
-prompt post that fires mention wakes.
+listing known profiles), AIC storage on the project/board record, the
+prompt post that fires mention wakes, and the listen bump/timeout sweep.
 """
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ class TestListenValidation:
     def test_self_mention_rejected(self, isolated_home, monkeypatch):
         posted = []
         monkeypatch.setattr(
-            "tools.set_session_tool._post_to_session_chat",
+            "tools.set_session_tool._post_listen_prompt",
             lambda agent, msg: posted.append(msg),
         )
         out = json.loads(set_session_tool(_FakeAgent(), listen="@neo decide this"))
@@ -85,7 +85,7 @@ class TestListenSuccess:
     def test_stores_aic_and_posts_prompt(self, isolated_home, monkeypatch):
         posted = []
         monkeypatch.setattr(
-            "tools.set_session_tool._post_to_session_chat",
+            "tools.set_session_tool._post_listen_prompt",
             lambda agent, msg: posted.append(msg),
         )
         out = json.loads(
@@ -95,11 +95,12 @@ class TestListenSuccess:
         assert '"listen"' in text
         assert "AIC=neo" in text
         assert "gopher, zephyr" in text
-        # Two posts: the listen prompt (fires mention wakes) then the params
-        # echo (standard set_session behavior). Order: prompt first.
+        # One post: the listen prompt itself (fires the mention wakes). The
+        # params echo is a SEPARATE call to _post_to_session_chat, which is
+        # intentionally not patched here — the prompt must go out as a plain
+        # message, not wrapped in the echo (Evan 2026-12-02).
         assert posted[0] == "@gopher and @zephyr: review the plan"
-        assert len(posted) == 2
-        assert "set_session:" in posted[1]
+        assert len(posted) == 1
 
         db = _board_db(isolated_home)
         row = db.execute("SELECT value FROM board_state WHERE key='aic:default'").fetchone()
@@ -141,7 +142,7 @@ class TestListenTrackingRow:
         monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "-1001234567890")
         monkeypatch.setenv("HERMES_SESSION_THREAD_ID", "6")
         monkeypatch.setattr(
-            "tools.set_session_tool._post_to_session_chat", lambda agent, msg: None
+            "tools.set_session_tool._post_listen_prompt", lambda agent, msg: None
         )
         out = json.loads(set_session_tool(_FakeAgent(), listen="@gopher review this"))
         text = json.dumps(out)
@@ -163,7 +164,7 @@ class TestListenTrackingRow:
             "HERMES_KANBAN_DB", str(isolated_home / "kanban" / "kanban.db")
         )
         monkeypatch.setattr(
-            "tools.set_session_tool._post_to_session_chat", lambda agent, msg: None
+            "tools.set_session_tool._post_listen_prompt", lambda agent, msg: None
         )
         out = json.loads(set_session_tool(_FakeAgent(), listen="@gopher hi"))
         assert "NO tracking" in json.dumps(out)
@@ -178,3 +179,65 @@ class TestListenTrackingRow:
         )
         db.close()
         assert count == 0
+
+
+class TestListenBump:
+    """Evan 2026-12-02: an agent that has not replied by the bump point gets
+    one nudge to send a summary to the AIC via @-mention."""
+
+    def test_bump_fires_for_silent_agent_only(self, tmp_path, monkeypatch):
+        from gateway import listen as listen_mod
+
+        db_path = tmp_path / "kanban.db"
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+        store = listen_mod.ListenStore(db_path=str(db_path))
+        now = 1_000_000
+        lid = store.start(
+            board_slug="default",
+            topic_key="telegram:-1:6",
+            aic="wintermute",
+            expected=["gopher", "neo"],
+            deadline=now + 1000,
+            deadline_seconds=1000,
+        )
+        store.mark_reply("telegram:-1:6", "gopher")  # neo stays silent
+        sent = []
+        monkeypatch.setattr(
+            "gateway.listen.subprocess.run",
+            lambda cmd, **kw: sent.append(cmd) or _Run(0, '{"ok": true}', ""),
+        )
+        bumped = listen_mod.maybe_bump_unanswered(now=now + 600)  # past bump point
+        assert bumped == ["neo"]
+        # the nudge targets the silent agent in the topic
+        assert any("neo:telegram:-1:6" in cmd for cmd in sent)
+        # idempotent: a second sweep does not re-bump
+        assert listen_mod.maybe_bump_unanswered(now=now + 700) == []
+        store.finalize(lid, expired=True)
+
+    def test_no_bump_before_the_bump_point(self, tmp_path, monkeypatch):
+        from gateway import listen as listen_mod
+
+        db_path = tmp_path / "kanban.db"
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+        store = listen_mod.ListenStore(db_path=str(db_path))
+        now = 1_000_000
+        store.start(
+            board_slug="default",
+            topic_key="telegram:-1:6",
+            aic="wintermute",
+            expected=["gopher"],
+            deadline=now + 1000,
+            deadline_seconds=1000,
+        )
+        monkeypatch.setattr(
+            "gateway.listen.subprocess.run",
+            lambda cmd, **kw: (_ for _ in ()).throw(AssertionError("must not run")),
+        )
+        assert listen_mod.maybe_bump_unanswered(now=now + 100) == []
+
+
+class _Run:
+    def __init__(self, returncode, stdout, stderr):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr

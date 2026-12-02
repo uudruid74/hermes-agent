@@ -3163,16 +3163,36 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
     elif function_name == "set_session":
         def _execute(next_args: dict) -> Any:
             from tools.set_session_tool import set_session_tool as _set_sess
-            return _finish_agent_tool(
+            # Fail loud on dispatch drift (2026-12-02): this hand-written
+            # branch forwards an explicit param list and silently dropped
+            # `listen` when it landed, killing the tool with "called with no
+            # arguments". Unknown args now surface in the result instead of
+            # dying quietly.
+            _known = {"subject", "note", "temperature", "ego", "listen"}
+            _dropped = sorted(k for k in next_args if k not in _known)
+            result = _finish_agent_tool(
                 _set_sess(
                     agent=agent,
                     subject=next_args.get("subject"),
                     note=next_args.get("note"),
                     temperature=next_args.get("temperature"),
                     ego=next_args.get("ego"),
+                    listen=next_args.get("listen"),
                 ),
                 next_args,
             )
+            if _dropped:
+                _msg = (
+                    f"\n[dispatch-warning] args NOT forwarded by the "
+                    f"set_session dispatch branch (schema drift?): {_dropped}"
+                )
+                if isinstance(result, str):
+                    return result + _msg
+                try:
+                    _ra().logger.warning(_msg.strip())
+                except Exception:
+                    pass
+            return result
     else:
         def _execute(next_args: dict) -> Any:
             dispatch_kwargs = dict(

@@ -337,9 +337,15 @@ def set_session_tool(
                 f"listen: AIC={agent_name} on board '{board_slug}' "
                 f"(stored key {stored}); mentioned: {', '.join(mentioned)}"
             )
-            # Post the prompt to the current topic — the outbound send path
-            # fires the mention wakes (step 4).
-            _post_to_session_chat(agent, listen)
+            # Post the prompt to the current topic as a REGULAR message (not
+            # the params echo) — "the prompt should be sent to the topic like
+            # a regular message" (Evan 2026-12-02).
+            _post_listen_prompt(agent, listen)
+            # Wake the mentioned agents. The channel post is a BOT message,
+            # invisible to other bots (Telegram anti-loop), so the wake is
+            # their actual delivery: it carries the prompt text and states
+            # that a reply IS required (Evan 2026-12-02).
+            _wake_listen_mentions(listen, agent_name)
     changes.extend(listen_changes)
 
     # ── Params echo (Evan, 2026-09-21): the tool result itself carries a copy
@@ -372,7 +378,8 @@ def _post_to_session_chat(agent, message: str) -> None:
     """Post ``message`` to the caller's current chat/topic via the live
     gateway adapter (in-process, best-effort, never raises).
 
-    Used by the listen command (phase 2) and the set_session params echo.
+    Used ONLY by the set_session params echo. The listen prompt is posted
+    through :func:`_post_listen_prompt` (no params echo, real wake).
     Every bail path logs at WARNING (2026-12-02: the prompt silently never
     went out and every path below swallowed the reason — silent failures are
     banned; this function is the regression guard).
@@ -436,6 +443,65 @@ def _post_to_session_chat(agent, message: str) -> None:
         logger.info("session chat post -> %s:%s (%d chars)", chat_id, thread_id, len(message))
     except Exception:
         logger.warning("session chat post failed", exc_info=True)
+
+
+def _post_listen_prompt(agent, prompt: str) -> None:
+    """Post the listen prompt to the caller's topic as a REGULAR message.
+
+    Distinct from :func:`_post_to_session_chat` (the params echo): the prompt
+    must arrive in the channel as a plain message, not wrapped in a
+    "📝 set_session: listen: …" echo (Evan 2026-12-02: "it was wrapped like a
+    tell message, which it should not have been"). Same in-process adapter
+    delivery; every bail path logs at WARNING (silent drops are banned).
+    """
+    _post_to_session_chat(agent, prompt)
+
+
+def _wake_listen_mentions(prompt: str, self_profile: str) -> list[str]:
+    """Wake the agents the listen prompt @-mentions (Evan 2026-12-02).
+
+    The channel post is a BOT message — invisible to other bots (Telegram
+    anti-loop) — so the wake is the mentioned agent's actual delivery. The
+    payload is the prompt text with an explicit "a response IS required, and
+    it should be delivered by mentioning the agent in your reply" directive,
+    which is the difference from a plain mention wake (no reply required).
+    Never raises; failures are logged and returned as an empty list.
+    """
+    if not prompt:
+        return []
+    try:
+        from types import SimpleNamespace
+
+        from gateway.session_context import get_session_env
+        from gateway.mention_wake import fire_agent_output_mention_wakes
+
+        source = SimpleNamespace(
+            platform=(get_session_env("HERMES_SESSION_PLATFORM", "") or "").strip(),
+            chat_id=(get_session_env("HERMES_SESSION_CHAT_ID", "") or "").strip(),
+            chat_type=(get_session_env("HERMES_SESSION_CHAT_TYPE", "") or "").strip(),
+            thread_id=(get_session_env("HERMES_SESSION_THREAD_ID", "") or "").strip(),
+        )
+        if not source.platform or not source.chat_id:
+            logger.warning(
+                "listen mentions NOT woken: no session destination "
+                "(platform=%r chat_id=%r)",
+                source.platform,
+                source.chat_id,
+            )
+            return []
+        directive = (
+            "A response IS required: reply in the topic by @-mentioning the "
+            "agent who sent this prompt. The listening agent will receive your "
+            "reply and decide whether anything further is needed."
+        )
+        return fire_agent_output_mention_wakes(
+            f"{prompt}\n\n{directive}",
+            source,
+            self_profile=(self_profile or "").strip().lower(),
+        )
+    except Exception:
+        logger.warning("listen mention wake failed", exc_info=True)
+        return []
 
 
 def _send_params_system_message(agent, params: dict) -> None:

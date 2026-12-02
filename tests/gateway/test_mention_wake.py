@@ -84,9 +84,13 @@ class TestFireMentionWakes:
                 _group_event("hey @clearview_hermes_bot and @neodaxbot"),
                 self_profile="gopher",
             )
+        # Exactly-once across the fleet: this gateway hosts gopher, so it wakes
+        # ONLY gopher. The wake target for gopher resolves to gopher's handle
+        # (Clearview_hermes_bot), and the wake is delivered via `hermes send -t`
+        # to the target profile's chat — not to a handle. The test's target
+        # string is profile:platform:chat:thread.
         assert woken == ["gopher"]
         assert len(calls) == 1
-        # target = profile:platform:chat:thread
         assert "gopher:telegram:-1001234567890:6" in calls[0]
 
     def test_other_profiles_never_fired_by_this_gateway(self):

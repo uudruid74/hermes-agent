@@ -138,4 +138,4 @@ def test_run_py_outbound_scan_is_wired():
 
 def test_listen_prompt_posts_to_session_chat():
     src = _read("/home/ekl/.hermes/hermes-agent/tools/set_session_tool.py")
-    assert "_post_to_session_chat(agent, listen)" in src, "the listen prompt must go out to the channel (Evan: 'the prompt parameter is the message that is supposed to go out')"
+    assert "_post_listen_prompt(agent, listen)" in src, "the listen prompt must go out to the channel as a regular message (Evan: 'the prompt parameter is the message that is supposed to go out')"

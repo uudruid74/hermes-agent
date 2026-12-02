@@ -160,8 +160,15 @@ def fire_mention_wakes(
         target = _wake_target(profile, event)
         if not target:
             continue
-        if _dispatch_wake(profile, target, text):
-            woken.append(profile)
+        try:
+            if _dispatch_wake(profile, target, text):
+                woken.append(profile)
+        except Exception:
+            # The wake is best-effort: a failure must never break message
+            # flow (the docstring promises "never raises"). subprocess.run is
+            # wrapped inside _dispatch_wake, but a mock/misconfiguration can
+            # still raise — log and continue rather than propagate.
+            logger.warning("mention wake dispatch failed for %s", profile, exc_info=True)
     return woken
 
 

@@ -552,3 +552,30 @@ def pytest_configure(config):
         else:
             cache_file.write_text("clean", encoding="utf-8")
 
+
+@pytest.fixture(autouse=True)
+def _reset_gateway_module_state():
+    """Reset process-wide gateway singletons between tests.
+
+    Two real defects hid here (2026-12-02):
+
+    1. ``gateway.mention_wake._DEFAULT_LIMITER`` is a module global with a
+       10-second window per (topic, profile). A test that fires a real wake
+       silently suppressed the NEXT test's wake on the same key — the suite
+       passed or failed depending on execution order.
+    2. ``gateway.mention_aliases._DEFAULT_REGISTRY`` memoizes the alias
+       registry; a test that patched ``load_registry`` could leave the real
+       registry in place for a later test that expected its own.
+
+    Resetting both makes test order irrelevant, which is the property the
+    production code relies on (each gateway process is its own singleton).
+    """
+    import gateway.mention_aliases as _ma
+    import gateway.mention_wake as _mw
+
+    _mw._DEFAULT_LIMITER = _mw.MentionWakeLimiter()
+    _ma._DEFAULT_REGISTRY = None
+    yield
+    _mw._DEFAULT_LIMITER = _mw.MentionWakeLimiter()
+    _ma._DEFAULT_REGISTRY = None
+
