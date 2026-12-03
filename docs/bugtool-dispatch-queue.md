@@ -5,43 +5,33 @@ Bug reports live as dated, front-mattered markdown under `wiki/Projects/<project
 `bugtoold` (`scripts/bugtoold.py`) watches them, commits watched changes, and dispatches
 checked bugs to the kanban board through the normal dispatch gates.
 
-This page documents the dispatch queue and the queue-drain verification that sits on top
-of it.
+This page documents the dispatch queue and the targeted-verification policy that sits on
+top of it.
 
-## Two-lane model (Evan)
+## Verification lane (Evan)
 
-The bug pipeline runs on two lanes:
+Every change gets code-review-graph blast-radius analysis, agent review, and the named
+test files that change touched. There is no slow lane and there is no suite — the
+22,000-test battery is never run (policy below).
 
-- **Fast lane** — every change gets code-review-graph blast-radius analysis + agent
-  review + targeted tests for that change. This keeps the queue moving.
-- **Slow lane** — the big suite runs **once**, after a night of changes, not after every
-  job. When the hermes-agent bug queue drains, `bugtoold` runs the named suite a single
-  time; a RED run dispatches a fix job to Neo through the normal gates.
+## Verification policy: targeted tests only (Evan, 2026-12-03)
 
-Evan's standing order (verbatim, recorded in `VERIFY_APPROVAL_NOTE` in the source):
+**The full suite is never run from bugtool.** `bugtool verify`, its `VERIFY_SUITES`
+registry, the drain hook that spawned it, and the `red-test-10am` cron arming were all
+removed in `1092c00da3` (t_692a4d51). Evan, verbatim:
 
-> "let's change this massive test suite to only run once after a night of changes.
-> Instead of running it after every job, we let bugtool run it when the queue empties,
-> and if it fails, it dispatches another job to Neo to fix the failures."
+> "Don't run that fucking test battery of 22000 tests ever again. We do targeted tests,
+> not 22000."
 
-## Queue-drain verify
+What replaces it:
 
-`bugtool verify [--on-drain]` runs the named big suite once and acts on the result.
-
-- **Trigger** — when the hermes-agent bug queue drains (no live bug tasks, no checked,
-  gate-complete bug waiting to dispatch), `bugtoold` spawns a **detached**
-  `bugtool verify --on-drain` so the watch loop never blocks on the long run.
-- **Scope** — only `hermes-agent` has a named suite today (the `VERIFY_SUITES`
-  registry); other boards get named suites later. `bugtool verify` on a project not in
-  the registry dies loudly.
-- **`--on-drain`** — only starts when the queue is drained AND this git sha hasn't been
-  verified yet (tracked in the verify marker). Without `--on-drain` it runs
-  unconditionally (manual invocation).
-- **RED** — auto-files `suite-red-<sha>` assigned to **Neo**, carrying the failure list,
-  and dispatches it through the **normal** dispatch gates. Approval provenance on the
-  auto-filed card is Evan's standing order, recorded verbatim. Idempotent: one card per
-  red sha.
-- **GREEN** — writes the result to the verify marker; no card.
+- **Per change, targeted.** Verification runs the named files a change touched, in
+  seconds. Code-review-graph supplies the blast radius; it does not imply a suite run.
+- **Reds are fixed when they are seen.** No "pre-existing" / "environmental" verdict: a
+  red is either fixed at its cause or named with its cause. Leaving it red is a failure
+  of the change, not a note in a summary.
+- **No auto-dispatched fix cards.** Nothing spawns a fixer from a test run. A red found
+  during work is that work's job; anything else is filed by a human.
 
 ## One-at-a-time per assignee
 
@@ -67,19 +57,7 @@ assignee before further dispatches for that agent are **deferred** — never dro
 A kanban task completion fires `kick_dispatch` (`hermes_cli/kanban.py`) — every mutation
 that can enable dispatch work, including `complete`, kicks one dispatch tick. So each
 completion is a dispatch event: the queue self-drains and the next checked bug goes out
-automatically. When the queue empties, the verify fires; if it's red the Neo fix card
-enters the same queue, closing the loop:
-
-```
-fix -> drain -> verify -> green
-```
-
-## Artifact law
-
-"We should not be chewing 1.7G of data, ever" (Evan 2026-11-17). The verify run measures
-tmp growth against a 512 MB budget (`BUGTOOL_VERIFY_BUDGET_MB`). An over-budget run is
-RED even if tests pass, and the top per-test-dir offenders are named in the card so the
-bloat is never anonymous.
+automatically. Nothing else fires at the drain — no suite run, no auto-filed fix card.
 
 ## Per-test ceiling
 
@@ -91,5 +69,6 @@ outlast real usage. Offenders fail loud as Timeout instead of silently grinding.
 Everything lives under `BUGTOOL_STATE_ROOT` (default `~/.local/state/bugtool`):
 
 - `bugs-dispatched.log` — dispatch records (one JSON line per dispatch attempt).
-- `suite-verify.json` — the verify marker (pid, sha, result).
-- `suite-verify.log` — the verify run's output.
+
+The `suite-verify.json` / `suite-verify.log` state files are gone with the verify run
+(`1092c00da3`); nothing writes them any more.
