@@ -67,16 +67,17 @@ def neutralise_subprocess(monkeypatch, bugtool):
     return calls
 
 
-def _new_args(slug, title="A title"):
-    return argparse.Namespace(
-        project="hermes-agent", slug=slug, title=title,
-        assignee="neo", tags="", severity="normal",
+def _new_args(bugtool, slug, title="A title"):
+    # From the real parser: cmd_new's flag set grows, and a hand-built
+    # Namespace misses the new fields instead of failing loudly.
+    return bugtool.parser().parse_args(
+        ["new", "hermes-agent", slug, title, "--assignee", "neo"]
     )
 
 
 def _make_bug_file(bugtool, projects_root, slug="test-section-mismatch"):
     (projects_root / "hermes-agent").mkdir(parents=True)
-    bugtool.cmd_new(_new_args(slug))
+    bugtool.cmd_new(_new_args(bugtool, slug))
     files = list((projects_root / "hermes-agent" / "bugs" / "pending").glob("*.md"))
     assert len(files) == 1, files
     return files[0]

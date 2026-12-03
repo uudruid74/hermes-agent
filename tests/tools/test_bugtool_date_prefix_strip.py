@@ -63,10 +63,11 @@ def neutralise_subprocess(monkeypatch, bugtool):
     return calls
 
 
-def _new_args(slug, title="A title"):
-    return argparse.Namespace(
-        project="hermes-agent", slug=slug, title=title,
-        assignee="neo", tags="", severity="normal",
+def _new_args(bugtool, slug, title="A title"):
+    # From the real parser: cmd_new's flag set grows, and a hand-built
+    # Namespace misses the new fields instead of failing loudly.
+    return bugtool.parser().parse_args(
+        ["new", "hermes-agent", slug, title, "--assignee", "neo"]
     )
 
 
@@ -111,7 +112,7 @@ def test_cmd_new_dated_slug_writes_single_dated_file(monkeypatch, tmp_path):
     bugtool, projects_root, _ = load_bugtool(monkeypatch, tmp_path)
     (projects_root / "hermes-agent").mkdir(parents=True)
     neutralise_subprocess(monkeypatch, bugtool)
-    bugtool.cmd_new(_new_args("2026-11-16-some-slug"))
+    bugtool.cmd_new(_new_args(bugtool, "2026-11-16-some-slug"))
     written = _written_pending(projects_root)
     assert len(written) == 1
     assert written[0].name == "2026-11-17-some-slug.md"
@@ -121,7 +122,7 @@ def test_cmd_new_undated_slug_yields_same_filename(monkeypatch, tmp_path):
     bugtool, projects_root, _ = load_bugtool(monkeypatch, tmp_path)
     (projects_root / "hermes-agent").mkdir(parents=True)
     neutralise_subprocess(monkeypatch, bugtool)
-    bugtool.cmd_new(_new_args("some-slug"))
+    bugtool.cmd_new(_new_args(bugtool, "some-slug"))
     written = _written_pending(projects_root)
     assert len(written) == 1
     assert written[0].name == "2026-11-17-some-slug.md"
@@ -131,7 +132,7 @@ def test_cmd_new_dated_slug_frontmatter_date_is_canonical_today(monkeypatch, tmp
     bugtool, projects_root, _ = load_bugtool(monkeypatch, tmp_path)
     (projects_root / "hermes-agent").mkdir(parents=True)
     neutralise_subprocess(monkeypatch, bugtool)
-    bugtool.cmd_new(_new_args("2026-11-16-some-slug"))
+    bugtool.cmd_new(_new_args(bugtool, "2026-11-16-some-slug"))
     text = _written_pending(projects_root)[0].read_text(encoding="utf-8")
     assert 'date: "2026-11-17"' in text
     assert "2026-11-16" not in text.splitlines()[0:7]  # no doubled date anywhere in frontmatter

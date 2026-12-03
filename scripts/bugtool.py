@@ -2002,11 +2002,14 @@ def file_suite_red_card(project: str, result: dict, sha: str) -> Optional[Path]:
         body_lines.append(f"OVER BUDGET — top offenders: {'; '.join(result['offenders']) or 'unattributed'}")
     body = "\n".join(body_lines)
     failures = "\n".join(result["failures"][:30]) or "(none parsed)"
-    args = argparse.Namespace(
-        project=project, slug=slug,
-        title=f"{slug}: full suite red at {sha}",
-        assignee="neo", tags="suite-red", severity="high",
-    )
+    # Built from the real parser, not a hand-rolled Namespace: cmd_new's CLI
+    # contract grows (--description/--repro/--expected/--actual/--summary),
+    # and a hand-built Namespace silently misses the new fields — which is
+    # exactly how this call site broke when they were added.
+    args = parser().parse_args([
+        "new", project, slug, f"{slug}: full suite red at {sha}",
+        "--assignee", "neo", "--tags", "suite-red", "--severity", "high",
+    ])
     try:
         cmd_new(args)
     except SystemExit:
