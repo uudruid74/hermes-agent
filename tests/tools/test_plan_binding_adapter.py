@@ -1118,3 +1118,91 @@ def test_remind_flags_a_separate_plan_awaiting_claim(monkeypatch):
     assert "t_wait" in result
     assert "UNCLAIMED" in result
     assert "plan continue t_wait" in result
+
+
+def test_delegated_plan_origin_stamps_creating_topic(monkeypatch):
+    """A delegated plan created inside a group topic anchors its wake to that
+    topic (profile:telegram:chat:thread), never the assignee's DM
+    (t_c5ff6025). The creating path reuses tell's `_origin_topic_wake_target`
+    resolver."""
+
+    conn = _db()
+    monkeypatch.setattr(plan, "_get_kanban_db", lambda board=None: conn)
+    monkeypatch.setattr(
+        plan, "clarify_tool", lambda *_args, **_kwargs: '{"user_response":"Approve"}'
+    )
+    monkeypatch.setenv("USERNAME", "neo")
+    monkeypatch.setenv("HERMES_SESSION_PROFILE", "neo")
+    monkeypatch.setattr(
+        "hermes_cli.kanban._resolve_session_chat",
+        lambda profile, session_id: ("telegram", "-1004406953125", "group", "6"),
+    )
+    import hermes_cli._subprocess_compat as _subproc
+
+    monkeypatch.setattr(_subproc, "spawn_detached", lambda argv: None)
+
+    agent = _Agent()
+
+    delegated = plan.plan(
+        agent, "new", title="Worker plan", goal="theirs",
+        assignee="ornith",
+    )
+    assert delegated.startswith("ornith has been notified"), delegated
+    child_id = conn.execute(
+        "SELECT id FROM tasks WHERE assignee='ornith' ORDER BY created_at DESC LIMIT 1"
+    ).fetchone()[0]
+
+    from hermes_cli.kanban_db import get_origin_routing
+
+    origin = get_origin_routing(conn, child_id)
+    assert origin["platform"] == "telegram"
+    assert origin["chat_id"] == "-1004406953125"
+    assert origin["thread_id"] == "6"
+    assert origin["profile"] == "neo"
+    # This dict is exactly what _deliver_kanban_notification consumes to
+    # build the wake target `platform:chat_id:thread_id` for the creating
+    # topic — the anchored delivery (t_c5ff6025).
+    assert f"{origin['platform']}:{origin['chat_id']}:{origin['thread_id']}" == (
+        "telegram:-1004406953125:6"
+    )
+
+
+def test_delegated_plan_origin_falls_back_to_session_pointer(monkeypatch):
+    """A private-DM origin has no shared topic, so the origin stays the
+    session pointer (platform='session') — the documented fallback."""
+
+    conn = _db()
+    monkeypatch.setattr(plan, "_get_kanban_db", lambda board=None: conn)
+    monkeypatch.setattr(
+        plan, "clarify_tool", lambda *_args, **_kwargs: '{"user_response":"Approve"}'
+    )
+    monkeypatch.setenv("USERNAME", "neo")
+    monkeypatch.setenv("HERMES_SESSION_PROFILE", "neo")
+    monkeypatch.setattr(
+        "hermes_cli.kanban._resolve_session_chat",
+        lambda profile, session_id: ("telegram", "8900123006", "private", ""),
+    )
+    import hermes_cli._subprocess_compat as _subproc
+
+    monkeypatch.setattr(_subproc, "spawn_detached", lambda argv: None)
+
+    agent = _Agent()
+    agent._session_db = _FlexibleSessionDB()
+    agent.session_id = "20260923_010101_abcdef"
+
+    delegated = plan.plan(
+        agent, "new", title="Worker plan", goal="theirs",
+        assignee="ornith",
+    )
+    assert delegated.startswith("ornith has been notified"), delegated
+    child_id = conn.execute(
+        "SELECT id FROM tasks WHERE assignee='ornith' ORDER BY created_at DESC LIMIT 1"
+    ).fetchone()[0]
+
+    from hermes_cli.kanban_db import get_origin_routing
+
+    origin = get_origin_routing(conn, child_id)
+    assert origin["platform"] == "session"
+    assert origin["chat_id"] == "20260923_010101_abcdef"
+    assert origin["thread_id"] == ""
+    assert origin["profile"] == "neo"

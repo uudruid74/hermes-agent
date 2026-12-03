@@ -824,16 +824,38 @@ def _refresh_origin(text: str, path: Path) -> None:
         return
     try:
         import hermes_cli.kanban_db as kb
+        from tools.tell_tool import _origin_topic_wake_target
+
+        profile = (os.environ.get("USERNAME") or "").strip()
         with kb.connect_closing() as conn:
             for task_id in task_ids_owned:
-                kb.store_origin_routing(
-                    conn,
-                    task_id,
-                    platform="session",
-                    chat_id=session_id,
-                    profile=(os.environ.get("USERNAME") or "").strip(),
-                    overwrite=True,
-                )
+                # Anchor to the current dispatcher's chat/topic when its
+                # session resolves to a shared chat or topic thread (the same
+                # resolver tell uses, Evan 2026-12-01). Keep the session-pointer
+                # origin as the documented fallback for DM / cron / CLI.
+                topic_target = _origin_topic_wake_target(profile, session_id)
+                if topic_target:
+                    # wake target shape: profile:platform:chat[:thread]
+                    _parts = topic_target.split(":")
+                    kb.store_origin_routing(
+                        conn,
+                        task_id,
+                        platform=_parts[1],
+                        chat_id=_parts[2],
+                        thread_id=_parts[3] if len(_parts) > 3 else "",
+                        profile=profile,
+                        allow_non_session=True,
+                        overwrite=True,
+                    )
+                else:
+                    kb.store_origin_routing(
+                        conn,
+                        task_id,
+                        platform="session",
+                        chat_id=session_id,
+                        profile=profile,
+                        overwrite=True,
+                    )
     except Exception as exc:  # best-effort: dispatch dedup still returns None
         print(f"origin refresh failed for {path.name}: {exc}", file=sys.stderr)
 

@@ -281,16 +281,36 @@ def _insert_request(
     if task_assignee != legacy._get_agent_name(agent):
         try:
             from hermes_cli.kanban_db import store_origin_routing
+            from tools.tell_tool import _origin_topic_wake_target
 
+            creator_profile = legacy._get_agent_name(agent)
             creator_session = (getattr(agent, "session_id", None) or "").strip()
             if creator_session:
-                store_origin_routing(
-                    conn,
-                    task_id,
-                    platform="session",
-                    chat_id=creator_session,
-                    profile=legacy._get_agent_name(agent),
-                )
+                # Anchor to the creating chat/topic when the origin session
+                # resolves to a shared chat or topic thread (the same resolver
+                # tell uses, Evan 2026-12-01). Keep the session-pointer origin
+                # as the documented fallback for private-DM / cron / CLI.
+                topic_target = _origin_topic_wake_target(creator_profile, creator_session)
+                if topic_target:
+                    # wake target shape: profile:platform:chat[:thread]
+                    _parts = topic_target.split(":")
+                    store_origin_routing(
+                        conn,
+                        task_id,
+                        platform=_parts[1],
+                        chat_id=_parts[2],
+                        thread_id=_parts[3] if len(_parts) > 3 else "",
+                        profile=creator_profile,
+                        allow_non_session=True,
+                    )
+                else:
+                    store_origin_routing(
+                        conn,
+                        task_id,
+                        platform="session",
+                        chat_id=creator_session,
+                        profile=creator_profile,
+                    )
         except (sqlite3.Error, ValueError, OSError, ImportError) as exc:
             # The durable created_by column is now the primary dispatcher
             # source, so this comment is a fallback only.  Still, a silent
