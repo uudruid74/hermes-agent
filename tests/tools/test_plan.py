@@ -4,6 +4,8 @@ import sqlite3
 import threading
 from types import SimpleNamespace
 
+import pytest
+
 from tools import plan
 
 
