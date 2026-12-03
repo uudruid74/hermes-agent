@@ -5360,11 +5360,14 @@ def recompute_ready(
             # claimed and executed without approval (#global-plan-approval).
             if cur_status == "blocked" and row["block_kind"] == "approval":
                 continue
-            # Invariant: unassigned tasks are never promoted to 'ready' — they
-            # stay held in 'todo' until an operator assigns them. This keeps
-            # "unassigned = held, never dispatched" structural.
-            if not (row["assignee"] or "").strip():
-                continue
+            # NOTE: unassigned tasks are NOT skipped here. Parent-release
+            # promotion is about dependency gating, not assignment — a task
+            # whose parents are all done becomes eligible to run regardless of
+            # whether an operator has assigned it yet. The "unassigned =
+            # held, never dispatched" invariant is enforced at claim dispatch
+            # time (claim_task demotes ready→todo with a claim_rejected
+            # event; dispatch_once skips or default-assigns), so promoting
+            # here cannot spawn a nameless worker.
             if cur_status == "blocked" and _has_sticky_block(conn, task_id):
                 # Worker / operator asked for human review — do not
                 # silently auto-recover.  ``unblock_task`` is the only

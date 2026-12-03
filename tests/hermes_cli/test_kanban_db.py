@@ -1234,10 +1234,10 @@ class TestSharedBoardPaths:
     def test_profile_worker_resolves_to_shared_root(
         self, tmp_path, monkeypatch
     ):
-        # Reproduces the bug: dispatcher uses ~/.hermes/kanban.db,
+        # Reproduces the bug: dispatcher uses ~/.hermes/kanban/kanban.db,
         # worker spawned with -p <profile> previously resolved to
         # ~/.hermes/profiles/<profile>/kanban.db. After the fix both
-        # converge on ~/.hermes/kanban.db.
+        # converge on ~/.hermes/kanban/kanban.db.
         default_home = tmp_path / ".hermes"
         default_home.mkdir()
         profile_home = default_home / "profiles" / "nehemiahkanban"
@@ -1247,7 +1247,7 @@ class TestSharedBoardPaths:
         # All four resolvers must anchor at the shared root, not the
         # profile-local HERMES_HOME.
         assert kb.kanban_home() == default_home
-        assert kb.kanban_db_path() == default_home / "kanban.db"
+        assert kb.kanban_db_path() == default_home / "kanban" / "kanban.db"
         assert kb.workspaces_root() == default_home / "kanban" / "workspaces"
         assert (
             kb.worker_log_path("t_0d214f19")
@@ -1341,7 +1341,9 @@ class TestSharedBoardPaths:
         kb._default_spawn(task, str(tmp_path / "ws"))
 
         env = captured["env"]
-        assert env["HERMES_KANBAN_DB"] == str(default_home / "kanban.db")
+        assert env["HERMES_KANBAN_DB"] == str(
+            default_home / "kanban" / "kanban.db"
+        )
         assert env["HERMES_KANBAN_WORKSPACES_ROOT"] == str(
             default_home / "kanban" / "workspaces"
         )

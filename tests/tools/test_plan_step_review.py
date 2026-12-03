@@ -157,6 +157,21 @@ def _delegated_plan(monkeypatch, steps=("inspect", "implement"), expansions=None
     return conn, sent, worker, dispatcher, task_id
 
 
+def _notice(argv: list[str]) -> str:
+    """Body of a captured ``hermes send`` argv.
+
+    The verified wake transport (_bridge_cli_wake) requests the machine
+    JSON shape: [hermes, send, -t, TARGET, --json, BODY]. Legacy
+    fire-and-forget spawns still use [hermes, send, -t, TARGET, BODY].
+    Resolve the body after the flags either way so assertions target the
+    body, never a positional index (t_27fad416).
+    """
+    assert argv[:2] == ["hermes", "send"], argv
+    if "--json" in argv:
+        return argv[argv.index("--json") + 1]
+    return argv[-1]
+
+
 def _stepno(conn: sqlite3.Connection, task_id: str):
     return conn.execute(
         "SELECT task_stepno FROM tasks WHERE id=?", (task_id,)
@@ -182,8 +197,8 @@ def test_advance_records_one_summary_holds_step_and_notifies_dispatcher(monkeypa
         "[plan-step-summary:1] Inspected parser and documented the failure"
     ]
     assert len(sent) == 1
-    assert sent[0][:4] == ["hermes", "send", "-t", "neo"]
-    notice = sent[0][4]
+    assert sent[0][4] == "--json", "production wake transport requests the machine JSON shape"
+    notice = _notice(sent[0])
     assert f"ornith has completed step 1, task id {task_id}" in notice
     assert "Goal: Ship verified work" in notice
     assert "[-] Step 1: inspect" in notice
@@ -217,7 +232,7 @@ def test_repeat_advance_while_pending_renotifies_without_mutation(monkeypatch):
     assert "ERROR" not in result
     assert len(sent) == 2, "the repeat must re-send the review request"
     assert sent[1][:4] == ["hermes", "send", "-t", "neo"]
-    assert sent[1][4] == sent[0][4], "the re-notify is the same review request"
+    assert _notice(sent[1]) == _notice(sent[0]), "the re-notify is the same review request"
     assert conn.execute(
         "SELECT COUNT(*) FROM task_events WHERE task_id=? "
         "AND kind='plan-step-review-pending'",
@@ -252,7 +267,7 @@ def test_approved_review_advances_and_notifies_worker(monkeypatch):
     assert _stepno(conn, task_id) == 2
     assert len(sent) == 1
     assert sent[0][:4] == ["hermes", "send", "-t", "ornith"]
-    message = sent[0][4]
+    message = _notice(sent[0])
     assert f"Task {task_id} Step 1 Approved by neo. Now complete Step 2" in message
     assert "Goal: Ship verified work" in message
     assert "Step 2: implement" in message
@@ -292,8 +307,8 @@ def test_yolo_review_persists_and_auto_approves_later_steps(monkeypatch):
     assert _stepno(conn, task_id) == 3
     assert bindings.pending_step_review(conn, task_id) is None
     assert len(sent) == 1
-    assert sent[0][:4] == ["hermes", "send", "-t", "neo"]
-    notice = sent[0][4]
+    assert sent[0][4] == "--json", "production wake transport requests the machine JSON shape"
+    notice = _notice(sent[0])
     assert "ornith has completed step 2" in notice
     assert "YOLO auto-approved this step" in notice
     assert "Summary:\nimplementation tested" in notice
@@ -311,7 +326,7 @@ def test_yolo_review_persists_and_auto_approves_later_steps(monkeypatch):
     assert conn.execute("SELECT COUNT(*) FROM execution_bindings").fetchone()[0] == 0
     assert len(sent) == 1
     assert sent[0][:4] == ["hermes", "send", "-t", "neo"]
-    assert "YOLO auto-approved this step" in sent[0][4]
+    assert "YOLO auto-approved this step" in _notice(sent[0])
 
     kinds = [
         row[0]
@@ -354,7 +369,7 @@ def test_denied_review_requires_bounded_response_and_keeps_step_open(monkeypatch
     assert too_long == "ERROR: review reason must be at most 1024 characters"
     assert denied == f"Task {task_id} Step 1 denied. Worker notified."
     assert _stepno(conn, task_id) == 1
-    message = sent[-1][4]
+    message = _notice(sent[-1])
     assert "Advancement has been denied. Reason: The failure case was not reproduced." in message
     assert "Step 1: inspect" in message
     assert "Please correct before attempting to advance again" in message
@@ -401,7 +416,7 @@ def test_final_step_waits_for_review_then_closes(monkeypatch):
     assert result == f"Task {task_id} Step 1 approved. Plan complete. Worker notified."
     assert conn.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()[0] == "done"
     assert conn.execute("SELECT COUNT(*) FROM execution_bindings").fetchone()[0] == 0
-    assert f"Task {task_id} Step 1 Approved by neo. Plan complete." in sent[0][4]
+    assert f"Task {task_id} Step 1 Approved by neo. Plan complete." in _notice(sent[0])
 
 
 def test_self_created_plan_uses_clarify_approve_deny_gate(monkeypatch):
@@ -756,7 +771,7 @@ def _review_approved_message(monkeypatch, *, expansions=None):
     sent.clear()
     plan.plan(dispatcher, "review", task_id=task_id, decision="approved")
     assert len(sent) == 1
-    return task_id, sent[0][4]
+    return task_id, _notice(sent[0])
 
 
 def test_approved_message_without_expansions_is_byte_identical(monkeypatch):
@@ -799,7 +814,7 @@ def test_denied_message_carries_reviewed_step_expansion(monkeypatch):
         dispatcher, "review", task_id=task_id, decision="denied", reason="redo"
     )
     assert len(sent) == 1
-    message = sent[0][4]
+    message = _notice(sent[0])
     assert message.startswith("Advancement has been denied. Reason: redo\n\n")
     assert f"Step 1: inspect\n\n{spec}\n\nPlease correct" in message
     assert "implement spec" not in message  # only the reviewed step
