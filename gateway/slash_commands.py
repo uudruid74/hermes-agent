@@ -325,6 +325,41 @@ class GatewaySlashCommandsMixin:
             return EphemeralReply(f"{header}\n\n{session_info}{_tip_line}")
         return EphemeralReply(f"{header}{_tip_line}")
 
+    async def _handle_new_all_command(
+        self, event: MessageEvent
+    ) -> Union[str, EphemeralReply]:
+        """Fleet broadcast /new-all (Evan 2026-12-03).
+
+        The reset counterpart to /compress-all: the Telegram mention gate
+        exempts the command so EVERY bot in the shared chat processes the
+        same message, and each gateway resets its OWN profile's session for
+        the requesting topic. The "all" is achieved by broadcast, never by
+        one process reaching into other profiles' stores.
+
+        Deliberately skips the destructive-slash confirm (/new's normal
+        gate): the confirm is registered per-session, so a fan-out would
+        require the owner to approve N separate dialogs for one action. The
+        safety posture matches /compress-all — user authorization runs in the
+        normal command gate, the broadcast is group/supergroup only, and the
+        command name must be on the adapter's explicit allowlist.
+        """
+        result = await self._handle_reset_command(event)
+        try:
+            profile = (os.environ.get("HERMES_AGENT_NAME")
+                       or os.environ.get("HERMES_PROFILE")
+                       or "agent")
+        except Exception:
+            profile = "agent"
+        prefix = f"[{profile}] "
+        # Preserve the auto-delete TTL when the underlying handler asked for
+        # one — EphemeralReply subclasses str, so a bare f-string would
+        # silently downgrade it to a permanent message.
+        if isinstance(result, EphemeralReply):
+            return EphemeralReply(
+                prefix + str(result), getattr(result, "ttl_seconds", None)
+            )
+        return prefix + str(result)
+
     async def _handle_profile_command(self, event: MessageEvent) -> str:
         """Handle /profile — show the profile serving this source and its home.
 

@@ -14356,6 +14356,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanStartupSyncMixin, Ga
                 "profile": self._handle_profile_command,
                 "update": self._handle_update_command,
                 "version": self._handle_version_command,
+                "new-all": self._handle_new_all_command,
             }.get(name)
             if plain is not None:
                 return await plain(event)
@@ -15534,6 +15535,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanStartupSyncMixin, Ga
 
         if canonical == "compress-all":
             return await self._handle_compress_all_command(event)
+
+        if canonical == "new-all":
+            return await self._handle_new_all_command(event)
 
         if canonical == "usage":
             return await self._handle_usage_command(event)

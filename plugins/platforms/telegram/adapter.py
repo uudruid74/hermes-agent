@@ -7819,18 +7819,19 @@ class TelegramAdapter(BasePlatformAdapter):
     # Fleet broadcast commands (Evan, 2026-12-01): a whitelisted owner command
     # that EVERY bot in a shared chat must process — independent of mention
     # gating — so one message fans out to all agents in the topic at once.
-    # Example: /compress-all compresses every agent's own session in-place.
+    # Examples: /compress-all compresses every agent's own session in-place;
+    # /new-all resets each agent's own session for this topic.
     # Security posture (Evan: "not worried about security since compression
     # is harmless", 2026-12-01): still scoped to (a) the sender passing the
     # TELEGRAM_ALLOWED_USERS authorization check, (b) group/supergroup chats
     # only, and (c) this explicit command allowlist — never arbitrary text.
-    FLEET_BROADCAST_COMMANDS = frozenset({"compress-all"})
+    FLEET_BROADCAST_COMMANDS = frozenset({"compress-all", "new-all"})
 
     def _is_fleet_broadcast_command(self, message) -> bool:
         """True when this group message is a fleet broadcast command.
 
-        Recognises ``/compress-all``, ``/compress-all@<any-bot>`` and its
-        aliases (``/compact-all``, ``/compressall``). Runs BEFORE mention
+        Recognises ``/compress-all`` and ``/new-all`` (plus the
+        ``@<any-bot>`` suffixed form and their registry aliases). Runs BEFORE mention
         gating in :meth:`_should_process_message` so every gateway that
         receives the update processes it, not just the mentioned bot.
         Authorization is NOT checked here — the command handler runs the

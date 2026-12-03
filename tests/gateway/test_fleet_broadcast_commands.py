@@ -139,3 +139,94 @@ class TestFleetBroadcastDispatch:
             mixin._handle_compress_all_command(None)
         )
         assert result == "[zephyr] context compressed"
+
+
+# ---------------------------------------------------------------------------
+# /new-all — the reset counterpart (Evan 2026-12-03)
+# ---------------------------------------------------------------------------
+
+
+class TestNewAllRecognition:
+    def test_new_all_recognized(self):
+        from plugins.platforms.telegram.adapter import TelegramAdapter
+
+        assert "new-all" in TelegramAdapter.FLEET_BROADCAST_COMMANDS
+        adapter = _make_adapter()
+        assert adapter._is_fleet_broadcast_command(_group_msg("/new-all")) is True
+
+    def test_bot_suffixed_form_recognized(self):
+        adapter = _make_adapter()
+        assert adapter._is_fleet_broadcast_command(_group_msg("/new-all@GopherBot")) is True
+
+    def test_registry_aliases_recognized(self):
+        adapter = _make_adapter()
+        assert adapter._is_fleet_broadcast_command(_group_msg("/reset-all")) is True
+        assert adapter._is_fleet_broadcast_command(_group_msg("/newall")) is True
+
+    def test_plain_new_is_not_a_broadcast(self):
+        """/new stays mention-gated — only the -all form fans out."""
+        adapter = _make_adapter()
+        assert adapter._is_fleet_broadcast_command(_group_msg("/new")) is False
+
+    def test_gate_passes_without_mention(self):
+        adapter = _make_adapter(require_mention=True)
+        assert adapter._should_process_message(_group_msg("/new-all"), is_command=True) is True
+
+
+class TestNewAllDispatch:
+    def test_registry_entry(self):
+        from hermes_cli.commands import resolve_command
+
+        cmd = resolve_command("new-all")
+        assert cmd is not None
+        assert cmd.name == "new-all"
+        assert cmd.gateway_only is True
+        # mid-run the reset must interrupt first, like /new
+        assert cmd.busy_policy == "interrupt_then_dispatch"
+        assert resolve_command("reset-all").name == "new-all"
+        assert resolve_command("newall").name == "new-all"
+
+    def test_handler_resets_and_prefixes_profile(self, monkeypatch):
+        import asyncio
+
+        from gateway.slash_commands import GatewaySlashCommandsMixin
+
+        monkeypatch.setenv("HERMES_PROFILE", "gopher")
+        monkeypatch.delenv("HERMES_AGENT_NAME", raising=False)
+        mixin = object.__new__(GatewaySlashCommandsMixin)
+
+        calls = []
+
+        async def fake_reset(event):
+            calls.append(event)
+            return "Started a new Hermes session."
+
+        mixin._handle_reset_command = fake_reset
+
+        result = asyncio.new_event_loop().run_until_complete(
+            mixin._handle_new_all_command("EVENT")
+        )
+        assert calls == ["EVENT"]
+        assert result == "[gopher] Started a new Hermes session."
+
+    def test_handler_preserves_ephemeral_ttl(self, monkeypatch):
+        import asyncio
+
+        from gateway.platforms.base import EphemeralReply
+        from gateway.slash_commands import GatewaySlashCommandsMixin
+
+        monkeypatch.setenv("HERMES_PROFILE", "zephyr")
+        monkeypatch.delenv("HERMES_AGENT_NAME", raising=False)
+        mixin = object.__new__(GatewaySlashCommandsMixin)
+
+        async def fake_reset(event):
+            return EphemeralReply("fresh session", ttl_seconds=42)
+
+        mixin._handle_reset_command = fake_reset
+
+        result = asyncio.new_event_loop().run_until_complete(
+            mixin._handle_new_all_command(None)
+        )
+        assert isinstance(result, EphemeralReply)
+        assert result == "[zephyr] fresh session"
+        assert result.ttl_seconds == 42
