@@ -8983,21 +8983,6 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanStartupSyncMixin, Ga
                 session_key,
             )
             effective_mode = "queue"
-        # Kanban status-change notifications arrive via hermes send -t
-        # with a JSON payload containing "source":"kanban". They must
-        # never interrupt the running agent — queue silently.
-        demoted_for_kanban = (
-            effective_mode == "interrupt"
-            and event.text
-            and '"source": "kanban"' in event.text
-        )
-        if demoted_for_kanban:
-            logger.debug(
-                "Demoting busy_input_mode 'interrupt' to 'queue' for session %s "
-                "because the message is a kanban notification",
-                session_key,
-            )
-            effective_mode = "queue"
         steered = False
         redirected = False
         if effective_mode == "steer":
