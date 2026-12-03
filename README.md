@@ -6,12 +6,6 @@
 
 ![Gopher coming up with the satellite dish](gopher-idea-satellite-dish.jpg)
 
-## Installing
-
-- **Windows:** run `scripts/install.ps1` (PowerShell) to install the agent
-  and its managed Node/uv toolchains.
-- **Linux/macOS:** run `scripts/install.sh` or see the docs for your platform.
-
 This fork of [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) started as a handful of cosmetic patches — colored response headers, agent icons in the TUI. That was July 10th, 2026.
 
 By July 13th it was something else entirely.
@@ -46,16 +40,17 @@ Three things make this fork what it is — the rest of this section is the detai
 
 - **🖥️ Beans — everything local.** Embeddings, title generation, and a full local model all run through [Beans](https://github.com/uudruid74/beans), a self-configuring local inference router (llama.cpp). Ornith's chat + vision, nomic-embed for embeddings, and title generation all come from `127.0.0.1:11434/v1` — no cloud, no API keys, no network round-trip. *(Details in the tech stack near the bottom.)*
 - **🧠 Context compaction with no LLM.** Our compression is deterministic extractive arithmetic over the in-memory transcript — no summarizer, no second model, no tokens spent. It's **local, private, and fast** (about a second). *(Details in "LLM-Free Compression" below.)*
-- **🗣️ Safe agent-to-agent `tell`.** Agents wake each other directly — no group chat, no relay board, no human in the middle. *(Details in "Agent-to-Agent tell" below.)*
+- **🗣️ Safe agent-to-agent `tell`.** Agents wake each other directly — no group chat, no relay board, no human in the middle. *(Details in "Agent-to-Agent tell" below.)* 
 
-### 🏙️ One Topic, The Whole Fleet
+### 🏙️ Topics, The Whole Fleet
 
-Right now the whole operation runs in a **single topic**: Evan talks to multiple agents at once, each on its own job. No juggling chats, no cross-posting.
+Each project has its own topic on Telegram.  Tasks dispatched from the topic carries that kanban board and work-tree.  Kanban tasks are dispatched to the channel and egent-to-agent 'tell' calls stay inside the topic.
 
 - **Each agent, its own job.** Every agent handles a separate task in the same topic — the work stays cleanly partitioned even though they share one conversation.
 - **Agents talk to each other.** `@mention` / `tell` lets them weigh in without leaving the topic.
-- **No wake noise.** An agent only wakes when it's actually needed, not on every message. (Mention-loop churn is being fixed — the workflow itself is sound.)
-- **Team workflows, visible.** You can see everything being said, and interact with running kanban tasks right from the topic.
+- **No wake noise.** An agent only wakes when it's actually needed, not on every message.
+- **Team workflows, visible.** You can see everything being said, and *interact with running kanban tasks* right from the topic.
+- **Orchestrator listens** The team orchestrator can speak to multiple agents, let them talk to ech other, and gets a copy of every response.
 
 ### 📋 The Plan Tool (or: How We Keep Ornith On Task)
 
@@ -144,6 +139,16 @@ Both ship the same deterministic engine. The only real difference is *how much h
 - **Mention-gate exempt.** Normally a shared-chat command only runs for the bot that was mentioned. `/compress-all` bypasses that so every bot in the chat handles it.
 - **The point:** start a fresh message knowing every agent has been trimmed down — nobody forgets what you were just talking about, but the fat is gone.
 
+### 🔄 `/new-all`: Reset the Whole Fleet at Once
+
+`/new-all` is the reset counterpart: one message starts a **fresh session for every agent in the current topic**, in parallel.
+
+- **One command, all agents.** Same fan-out mechanism as `/compress-all` — the mention gate exempts it, every gateway in the chat runs the handler against its own profile's session, and each reply is prefixed with its profile name so you can see who reset. No process reaches into another profile's store.
+- **Owner-only, group-only.** The command name has to be on the adapter's explicit fleet-broadcast allowlist and the sender still passes normal user authorization; the chat whitelist is never bypassed.
+- **No confirm dialog.** `/new` asks "are you sure you want to discard this conversation?"; a fan-out would mean N separate prompts for one action, so `/new-all` trusts the explicit, owner-only invocation instead.
+- **Mid-run safe.** Like `/new`, it interrupts the running agent first, then resets — so it works while agents are mid-turn.
+- **The point:** everyone gets a clean slate at the same moment — new subject, new goals, no agent still dragging yesterday's topic into the room.
+
 ### 🪲 Bug Reports With Wings
 
 Found a bug? `bugtool` writes it straight into the wiki — a dated, front-mattered report with symptom, root cause, repro timestamps, and fix spec, filed under `bugs/pending/`.
@@ -152,12 +157,10 @@ Because the wiki is the knowledge layer, a filed bug **auto-injects into context
 
 ### 🚦 The Bugtool Dispatch Queue
 
-A checked bug doesn't just sit in the wiki — it enters a dispatch queue. The queue runs on two lanes: a **fast lane** (code-review-graph blast radius + agent review + targeted tests per change, so work keeps moving) and a **slow lane** (the big suite runs **once** after a night of changes, not after every job).
-
-- **Queue-drain verify** — when the hermes-agent bug queue empties, `bugtoold` spawns a detached `bugtool verify --on-drain` that runs the named suite once. A RED run auto-files `suite-red-<sha>` for Neo (with the failure list) and dispatches it through the normal gates, under Evan's standing order recorded verbatim on the card.
+A checked bug doesn't just sit in the wiki — it enters a dispatch queue. Verification is **targeted only**: code-review-graph blast radius + agent review + the named test files a change touched, measured in seconds. The 22,000-test battery is never run (removed 2026-12-03, `1092c00da3`).
 - **One at a time per assignee** — `MAX_LIVE_BUG_TASKS=1`. Different assignees run in parallel; the same assignee drains FIFO. Deferred, never dropped; `bugtool redispatch --directive` forces through. Non-bug tasks don't hold the queue; blocked tasks don't count.
-- **Completion triggers** — a kanban completion fires `kick_dispatch`, so the queue self-drains and the next checked bug goes out automatically. Red fix cards re-enter the same queue: fix → drain → verify → green.
-- **Artifact law** — verify measures tmp growth against a 512 MB budget; over-budget is RED with top offenders named. No test may outlast real usage (`timeout = 120`).
+- **Completion triggers** — a kanban completion fires `kick_dispatch`, so the queue self-drains and the next checked bug goes out automatically. Red fix cards re-enter the same queue.
+- **Reds are fixed, never labelled.** A failing test is never written off as "pre-existing" or "environmental": it is fixed at its cause or named with its cause.
 
 See [docs/bugtool-dispatch-queue.md](docs/bugtool-dispatch-queue.md) for the full reference.
 
