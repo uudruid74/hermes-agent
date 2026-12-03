@@ -36,6 +36,18 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 
+def _ban_full_kanban_monster(config):
+    """Evan 2026-12-03: the combined ``tests/tools tests/hermes_cli``
+    suite (~22k tests) exhausted RAM and crashed the host. It is banned.
+    Any invocation that asks for both trees together exits immediately,
+    before a single test module is imported."""
+    args = [str(a).rstrip("/") for a in getattr(config, "args", [])]
+    wants_tools = any(a.endswith("tests/tools") for a in args)
+    wants_cli = any(a.endswith("tests/hermes_cli") for a in args)
+    if wants_tools and wants_cli:
+        pytest.exit("this test is banned", returncode=1)
+
+
 # ── Sandbox HERMES_HOME before ANY test module is imported ──────────────────
 # `hermes_cli/main.py` calls `setup_logging()` at MODULE level, which resolves
 # `get_hermes_home()` and attaches rotating file handlers to the ROOT logger.
@@ -966,6 +978,7 @@ _ALLOW_MACOS_KEYCHAIN_MARK = "allow_macos_keychain"
 
 def pytest_configure(config):  # noqa: D401 — pytest hook
     """Register markers used by hermetic conftest."""
+    _ban_full_kanban_monster(config)
     config.addinivalue_line(
         "markers",
         f"{_LIVE_SYSTEM_GUARD_BYPASS_MARK}: bypass the live-system guard "
