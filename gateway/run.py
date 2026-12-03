@@ -490,6 +490,74 @@ def _redact_approval_command(cmd: "str | None") -> str:
     return redact_sensitive_text(str(cmd or ""), force=True)
 
 
+# Terminal progress previews: how many ``&&``-split stages a single-line
+# preview may show before the rest are collapsed into a count.
+_TERMINAL_PREVIEW_SEGMENTS = 3
+
+
+def _split_command_segments(command: str) -> list[str]:
+    """Split a shell command into display segments on ``&&`` (quote-aware).
+
+    Display only — the command that runs is never rewritten. ``&&`` inside
+    single or double quotes (``grep -rn "a && b"``) stays inside its
+    segment, and real newlines are treated as stage boundaries too.
+    """
+    segments: list[str] = []
+    for line in str(command or "").splitlines():
+        current: list[str] = []
+        quote = ""
+        i = 0
+        text = line.strip()
+        while i < len(text):
+            ch = text[i]
+            if quote:
+                current.append(ch)
+                if ch == quote:
+                    quote = ""
+                i += 1
+                continue
+            if ch in "\"'":
+                quote = ch
+                current.append(ch)
+                i += 1
+                continue
+            if ch == "&" and text.startswith("&&", i):
+                segments.append("".join(current).strip())
+                current = []
+                i += 2
+                continue
+            current.append(ch)
+            i += 1
+        segments.append("".join(current).strip())
+    return [seg for seg in segments if seg]
+
+
+def _terminal_preview_block(
+    command: str,
+    cap: int,
+    max_segments: int = _TERMINAL_PREVIEW_SEGMENTS,
+) -> str:
+    """Per-line-capped preview where ``&&`` becomes a line break.
+
+    A pipeline of stages truncated at ``cap`` characters used to show only
+    the head of the FIRST stage (``cd /home/ekl/... && ...``), which named
+    the directory and hid the work. Splitting on ``&&`` and capping each
+    line shows the start of several stages instead. Each line is capped
+    individually; surplus stages collapse to a count so the bubble stays
+    bounded.
+    """
+    segments = _split_command_segments(command) or [str(command or "").strip()]
+    shown = segments[:max_segments]
+    lines = [
+        (seg[: cap - 3].rstrip() + "...") if cap > 3 and len(seg) > cap else seg
+        for seg in shown
+    ]
+    dropped = len(segments) - len(shown)
+    if dropped > 0:
+        lines.append(f"... (+{dropped} more)")
+    return "\n".join(lines)
+
+
 def _format_exec_approval_fallback(
     command: str,
     description: str,
@@ -3767,16 +3835,14 @@ class TurnRunner:
                 "" if ctx.last_was_terminal_block[0] else f"{emoji} {tool_name}\n"
             )
             _code_block_full = f"{_block_header}```\n{_cmd_full}\n```"
-            # Single-line, capped preview for non-verbose modes.
+            # Single-line, capped preview for non-verbose modes. ``&&`` is
+            # rendered as a line break and each stage is capped on its own:
+            # capping the whole command at 40 chars showed only the head of
+            # the first stage (``cd /home/ekl/.hermes/hermes-agent && ...``),
+            # naming the directory and hiding the work (Evan, 2026-12-03).
             _pl = get_tool_preview_max_len()
             _cap = _pl if _pl > 0 else 40
-            _lines = _cmd_full.splitlines()
-            _cmd_short = _lines[0] if _lines else _cmd_full
-            _multiline = len(_lines) > 1
-            if len(_cmd_short) > _cap:
-                _cmd_short = _cmd_short[:_cap - 3] + "..."
-            elif _multiline:
-                _cmd_short = _cmd_short + " ..."
+            _cmd_short = _terminal_preview_block(_cmd_full, _cap)
             _code_block_short = f"{_block_header}```\n{_cmd_short}\n```"
 
         # Verbose mode: show detailed arguments, respects tool_preview_length

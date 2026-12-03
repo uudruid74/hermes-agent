@@ -1415,11 +1415,34 @@ async def test_terminal_progress_renders_fenced_code_block(monkeypatch, tmp_path
     # Bare fenced block, no language tag (no '```bash').
     assert "```" in all_content
     assert "```bash" not in all_content
-    # Non-verbose collapses to the first line + truncation marker — the later
-    # command lines must NOT appear (this was the "huge block" regression).
+    # Non-verbose previews each stage on its own line, capped per line
+    # (Evan, 2026-12-03: "&& -> \n, then truncate line by line" — the old
+    # whole-command cap showed only the head of the first stage). The bubble
+    # stays bounded: at most three stages, each at most the preview cap, and
+    # surplus stages collapse to a "(+N more)" marker — that bound, not
+    # "first line only", is what keeps the huge-block regression (#42634) shut.
     assert "set -euo pipefail" in all_content
-    assert "npm install -g hyperframes@latest" not in all_content
-    assert "node --version" not in all_content
+    short_blocks = [
+        block.split("\n")
+        for block in all_content.split("```")
+        if block.strip() and "set -euo pipefail" in block
+    ]
+    assert short_blocks, "no fenced preview block rendered"
+    body = [line for line in short_blocks[0] if line]
+    assert len(body) <= 3
+    assert all(len(line) <= 40 for line in body)
+    # A command longer than three stages collapses instead of growing.
+    from gateway.run import _terminal_preview_block
+
+    many = " && ".join(f"step{i}" for i in range(6))
+    collapsed = _terminal_preview_block(many, 40)
+    assert collapsed.splitlines()[-1] == "... (+3 more)"
+    # Exactly the three stages, in order, nothing appended: bounded AND complete.
+    assert body == [
+        "set -euo pipefail",
+        "printf 'node: '; node --version",
+        "npm install -g hyperframes@latest",
+    ]
     # No truncated quoted preview for the terminal command.
     assert 'terminal: "' not in all_content
 
