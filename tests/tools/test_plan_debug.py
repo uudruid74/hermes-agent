@@ -7,8 +7,31 @@ import json
 import re
 import sqlite3
 
+import pytest
+
 from hermes_cli.kanban_db import SCHEMA_SQL
 from tools import plan
+
+
+# `plan new` generates its own steps (t_8d23f0ee step 10) — stub the
+# auxiliary generator for deterministic tests.
+_GEN_TITLES = ["work"]
+
+
+@pytest.fixture(autouse=True)
+def _auto_gen_steps(monkeypatch):
+    from hermes_cli.plan_generate import GeneratePlanOutcome
+
+    _GEN_TITLES[:] = ["work"]
+
+    def fake_gen(title, goal, *, timeout=None):
+        return GeneratePlanOutcome(
+            ok=True, titles=list(_GEN_TITLES), expansions=None
+        )
+
+    monkeypatch.setattr(
+        "hermes_cli.plan_generate.generate_plan_steps", fake_gen
+    )
 
 
 class _State:
@@ -98,8 +121,9 @@ def test_preapproved_debug_plan_skips_callback_and_links_coding_task(monkeypatch
     agent = _Agent(state)
     _bind(monkeypatch, conn, state)
 
+    _GEN_TITLES[:] = ["run smoke test"]
     result = plan._cmd_new(
-        agent, "debug", "exercise coding task", ["run smoke test"],
+        agent, "debug", "exercise coding task",
         kind="debug", pre_approved=True, parent_task_id="coding", debug_plan_id="coding",
     )
 

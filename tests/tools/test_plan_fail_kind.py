@@ -18,6 +18,27 @@ from tools import plan
 from tools import plan_binding_adapter
 
 
+# `plan new` generates its own steps (t_8d23f0ee step 10) — stub the
+# auxiliary generator for deterministic tests.
+_GEN_TITLES = ["work"]
+
+
+@pytest.fixture(autouse=True)
+def _auto_gen_steps(monkeypatch):
+    from hermes_cli.plan_generate import GeneratePlanOutcome
+
+    _GEN_TITLES[:] = ["work"]
+
+    def fake_gen(title, goal, *, timeout=None):
+        return GeneratePlanOutcome(
+            ok=True, titles=list(_GEN_TITLES), expansions=None
+        )
+
+    monkeypatch.setattr(
+        "hermes_cli.plan_generate.generate_plan_steps", fake_gen
+    )
+
+
 class _SessionDB:
     def get_compression_root(self, session_id):
         return "compression-root"
@@ -74,7 +95,7 @@ def _active_plan(env):
     """Create + approve a plan; returns (agent, task_id, status)."""
     agent = _Agent()
     result = plan.plan(
-        agent, "new", title="Bound plan", goal="Work it", steps=["do it"]
+        agent, "new", title="Bound plan", goal="Work it"
     )
     assert result.startswith("TASK APPROVED (t_")
     task_id = env.conn.execute("SELECT id FROM tasks").fetchone()["id"]

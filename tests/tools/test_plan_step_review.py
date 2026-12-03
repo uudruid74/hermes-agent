@@ -12,6 +12,27 @@ from hermes_cli.kanban_db import SCHEMA_SQL
 from tools import plan
 
 
+# `plan new` generates its own steps (t_8d23f0ee step 10) — stub the
+# auxiliary generator for deterministic tests.
+_GEN_TITLES = ["work"]
+
+
+@pytest.fixture(autouse=True)
+def _auto_gen_steps(monkeypatch):
+    from hermes_cli.plan_generate import GeneratePlanOutcome
+
+    _GEN_TITLES[:] = ["work"]
+
+    def fake_gen(title, goal, *, timeout=None):
+        return GeneratePlanOutcome(
+            ok=True, titles=list(_GEN_TITLES), expansions=None
+        )
+
+    monkeypatch.setattr(
+        "hermes_cli.plan_generate.generate_plan_steps", fake_gen
+    )
+
+
 @pytest.fixture(autouse=True)
 def _no_real_wake(monkeypatch):
     """Hostage guard (agent-wake-routing): a test that forgets to fake the
@@ -97,9 +118,20 @@ def _install(monkeypatch):
 
 
 def _delegated_plan(monkeypatch, steps=("inspect", "implement"), expansions=None):
+    from hermes_cli.plan_generate import GeneratePlanOutcome
+
     conn, sent = _install(monkeypatch)
     monkeypatch.setattr(
         plan, "clarify_tool", lambda *_args, **_kwargs: '{"user_response":"Approve"}'
+    )
+    # `plan new` generates its own steps (t_8d23f0ee step 10). This helper
+    # is imported by sibling modules too, so it installs the generator stub
+    # itself rather than relying on any module-local autouse fixture.
+    monkeypatch.setattr(
+        "hermes_cli.plan_generate.generate_plan_steps",
+        lambda title, goal, **kw: GeneratePlanOutcome(
+            ok=True, titles=list(steps), expansions=None
+        ),
     )
     creator = _Agent("neo", "20260923_010101_abcdef")
     worker = _Agent("ornith", "20260923_010102_abcdef")
@@ -109,7 +141,6 @@ def _delegated_plan(monkeypatch, steps=("inspect", "implement"), expansions=None
         "new",
         title="Review gate",
         goal="Ship verified work",
-        steps=list(steps),
         assignee="ornith",
     )
     task_id = conn.execute("SELECT id FROM tasks").fetchone()[0]
@@ -384,12 +415,12 @@ def test_self_created_plan_uses_clarify_approve_deny_gate(monkeypatch):
 
     monkeypatch.setattr(plan, "clarify_tool", clarify)
     worker = _Agent("ornith", "20260923_010105_abcdef")
+    _GEN_TITLES[:] = ["inspect", "implement"]
     plan.plan(
         worker,
         "new",
         title="Self plan",
         goal="Use the human gate",
-        steps=["inspect", "implement"],
     )
     task_id = conn.execute("SELECT id FROM tasks").fetchone()[0]
 
@@ -418,12 +449,12 @@ def test_yolo_answer_enables_auto_approve(monkeypatch):
 
     monkeypatch.setattr(plan, "clarify_tool", clarify)
     worker = _Agent("ornith", "20260923_010107_abcdef")
+    _GEN_TITLES[:] = ["inspect", "implement", "ship"]
     plan.plan(
         worker,
         "new",
         title="Self plan yolo",
         goal="Stop asking",
-        steps=["inspect", "implement", "ship"],
     )
     task_id = conn.execute("SELECT id FROM tasks").fetchone()[0]
 
@@ -450,8 +481,9 @@ def test_self_created_denial_prompts_for_response(monkeypatch):
 
     monkeypatch.setattr(plan, "clarify_tool", clarify)
     worker = _Agent("ornith", "20260923_010106_abcdef")
+    _GEN_TITLES[:] = ["verify", "ship"]
     plan.plan(
-        worker, "new", title="Self plan", goal="Gate it", steps=["verify", "ship"]
+        worker, "new", title="Self plan", goal="Gate it"
     )
     task_id = conn.execute("SELECT id FROM tasks").fetchone()[0]
 
@@ -482,8 +514,9 @@ def _interactive_review(monkeypatch, answers, session):
 
     monkeypatch.setattr(plan, "clarify_tool", clarify)
     worker = _Agent("ornith", session)
+    _GEN_TITLES[:] = ["verify", "ship"]
     plan.plan(
-        worker, "new", title="Self plan", goal="Gate it", steps=["verify", "ship"]
+        worker, "new", title="Self plan", goal="Gate it"
     )
     task_id = conn.execute("SELECT id FROM tasks").fetchone()[0]
     return conn, questions, worker, task_id
@@ -629,8 +662,9 @@ def test_headless_self_plan_reports_blocked_no_reviewer(monkeypatch):
     worker = _Agent("ornith", "20260923_020103_abcdef")
 
     # `new` approves + binds via the (mocked) clarify gate, so the plan is active.
+    _GEN_TITLES[:] = ["inspect"]
     plan.plan(
-        worker, "new", title="Headless", goal="No human available", steps=["inspect"]
+        worker, "new", title="Headless", goal="No human available"
     )
     task_id = conn.execute("SELECT id FROM tasks").fetchone()[0]
 

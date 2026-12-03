@@ -7,8 +7,31 @@ import sqlite3
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from hermes_cli.kanban_db import SCHEMA_SQL
 from tools import plan_binding_adapter, plan
+
+
+# `plan new` generates its own steps (t_8d23f0ee step 10) — stub the
+# auxiliary generator for deterministic tests.
+_GEN_TITLES = ["work"]
+
+
+@pytest.fixture(autouse=True)
+def _auto_gen_steps(monkeypatch):
+    from hermes_cli.plan_generate import GeneratePlanOutcome
+
+    _GEN_TITLES[:] = ["work"]
+
+    def fake_gen(title, goal, *, timeout=None):
+        return GeneratePlanOutcome(
+            ok=True, titles=list(_GEN_TITLES), expansions=None
+        )
+
+    monkeypatch.setattr(
+        "hermes_cli.plan_generate.generate_plan_steps", fake_gen
+    )
 
 
 class _SessionDB:
@@ -51,7 +74,7 @@ def test_new_approval_binds_compression_root_not_session_or_env(monkeypatch):
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_wrong_env_task")
 
     result = plan.plan(
-        _Agent(), "new", title="Bound plan", goal="Bind safely", steps=["work"]
+        _Agent(), "new", title="Bound plan", goal="Bind safely"
     )
 
     assert result.startswith("TASK APPROVED (t_")
@@ -74,12 +97,12 @@ def test_new_approval_question_contains_full_plan(monkeypatch):
 
     monkeypatch.setattr(plan, "clarify_tool", approve)
 
+    _GEN_TITLES[:] = ["Inspect the prompt", "Render every step"]
     plan.plan(
         _Agent(),
         "new",
         title="Visible plan",
         goal="Keep the full plan visible",
-        steps=["Inspect the prompt", "Render every step"],
     )
 
     assert "## Plan: Visible plan" in seen["question"]
@@ -106,7 +129,7 @@ def test_stop_guard_arms_only_for_open_work(monkeypatch):
     agent = _Agent()
 
     result = plan.plan(
-        agent, "new", title="Open plan", goal="Work it", steps=["work"]
+        agent, "new", title="Open plan", goal="Work it"
     )
     assert result.startswith("TASK APPROVED (t_")
     task_id = conn.execute("SELECT id FROM tasks").fetchone()["id"]
@@ -159,7 +182,7 @@ def test_active_plan_is_top_level_classifies_creator_owned(monkeypatch):
     )
     agent = _Agent()
 
-    result = plan.plan(agent, "new", title="Driver plan", goal="Drive", steps=["work"])
+    result = plan.plan(agent, "new", title="Driver plan", goal="Drive")
     assert result.startswith("TASK APPROVED (t_")
     task_id = conn.execute("SELECT id FROM tasks").fetchone()["id"]
 
@@ -196,7 +219,6 @@ def test_iteration_limit_parks_manual_plan_in_attention(monkeypatch):
         "new",
         title="Long step",
         goal="finish despite a turn boundary",
-        steps=["work until complete"],
     )
     task_id = conn.execute("SELECT task_id FROM execution_bindings").fetchone()[0]
 
@@ -251,12 +273,12 @@ def test_iteration_limit_does_not_block_plan_with_pending_review(monkeypatch):
         plan, "clarify_tool", lambda *_args, **_kwargs: '{"user_response":"Approve"}'
     )
     agent = _Agent()
+    _GEN_TITLES[:] = ["submit this step", "finish later"]
     plan.plan(
         agent,
         "new",
         title="Submitted step",
         goal="wait for review",
-        steps=["submit this step", "finish later"],
     )
     key = execution_bindings.identity_for_agent(agent)
     binding = execution_bindings.get_binding(conn, key)
@@ -292,12 +314,12 @@ def test_approve_question_contains_full_plan(monkeypatch):
         plan, "clarify_tool", lambda *_args, **_kwargs: '{"user_response":""}'
     )
     agent = _Agent()
+    _GEN_TITLES[:] = ["Load the goal", "Load all steps"]
     plan.plan(
         agent,
         "new",
         title="Blocked plan",
         goal="Show the blocked plan",
-        steps=["Load the goal", "Load all steps"],
     )
     task_id = conn.execute("SELECT id FROM tasks").fetchone()[0]
     seen = {}
@@ -345,7 +367,7 @@ def test_approve_is_idempotent_after_inline_delegated_approval(monkeypatch):
     agent = _Agent()
 
     delegated = plan.plan(
-        agent, "new", title="Worker plan", goal="theirs", steps=["one"],
+        agent, "new", title="Worker plan", goal="theirs",
         assignee="ornith",
     )
     assert delegated.startswith("ornith has been notified"), delegated
@@ -383,12 +405,12 @@ def test_new_nests_implicitly_under_the_active_plan(monkeypatch):
     )
     agent = _Agent()
 
-    first = plan.plan(agent, "new", title="Parent", goal="parent", steps=["one"])
+    first = plan.plan(agent, "new", title="Parent", goal="parent")
     assert first.startswith("TASK APPROVED")
     parent_id = conn.execute("SELECT task_id FROM execution_bindings").fetchone()[0]
 
     child = plan.plan(
-        agent, "new", title="Implicit child", goal="no parent arg", steps=["one"]
+        agent, "new", title="Implicit child", goal="no parent arg"
     )
     assert child.startswith("TASK APPROVED"), child
     child_id = conn.execute("SELECT task_id FROM execution_bindings").fetchone()[0]
@@ -411,12 +433,12 @@ def test_new_rejects_a_parent_that_is_not_the_active_plan(monkeypatch):
     )
     agent = _Agent()
 
-    first = plan.plan(agent, "new", title="Parent", goal="parent", steps=["one"])
+    first = plan.plan(agent, "new", title="Parent", goal="parent")
     assert first.startswith("TASK APPROVED")
     before = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
 
     blocked = plan.plan(
-        agent, "new", title="Wrong parent", goal="no", steps=["one"],
+        agent, "new", title="Wrong parent", goal="no",
         parent_task_id="t_doesnotexist",
     )
     assert blocked.startswith("PLAN_CONFLICT"), blocked
@@ -440,13 +462,13 @@ def test_delegated_new_does_not_nest_under_the_callers_active_plan(monkeypatch):
     agent = _Agent()
 
     # The caller has its own active Plan — the dispatcher's own work.
-    own = plan.plan(agent, "new", title="My own plan", goal="mine", steps=["one"])
+    own = plan.plan(agent, "new", title="My own plan", goal="mine")
     assert own.startswith("TASK APPROVED"), own
     own_task = conn.execute("SELECT task_id FROM execution_bindings").fetchone()[0]
 
     # Now dispatch a plan at ANOTHER agent while our own plan is still active.
     delegated = plan.plan(
-        agent, "new", title="Worker plan", goal="theirs", steps=["one"],
+        agent, "new", title="Worker plan", goal="theirs",
         assignee="ornith",
     )
     # A delegated plan is NOT auto-approved — it notifies the worker instead.
@@ -478,12 +500,12 @@ def test_delegated_new_rejects_an_explicit_parent(monkeypatch):
     )
     agent = _Agent()
 
-    plan.plan(agent, "new", title="My own plan", goal="mine", steps=["one"])
+    plan.plan(agent, "new", title="My own plan", goal="mine")
     own_task = conn.execute("SELECT task_id FROM execution_bindings").fetchone()[0]
     before = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
 
     blocked = plan.plan(
-        agent, "new", title="Nested dispatch", goal="theirs", steps=["one"],
+        agent, "new", title="Nested dispatch", goal="theirs",
         assignee="ornith", parent_task_id=own_task,
     )
     assert blocked.startswith("PLAN_CONFLICT"), blocked
@@ -506,7 +528,7 @@ def test_closing_a_cross_agent_child_refuses_to_restore_foreign_parent(monkeypat
     agent = _Agent()
 
     # A dispatcher's own active plan.
-    plan.plan(agent, "new", title="Dispatcher plan", goal="mine", steps=["one"])
+    plan.plan(agent, "new", title="Dispatcher plan", goal="mine")
     own_task = conn.execute("SELECT task_id FROM execution_bindings").fetchone()[0]
 
     # A delegated child pointed at it by hand — exactly what the pre-fix code
@@ -584,7 +606,7 @@ def test_advance_closes_binding_and_records_required_summary(monkeypatch):
         plan, "clarify_tool", lambda *_args, **_kwargs: '{"user_response":"Approve"}'
     )
     agent = _Agent()
-    result = plan.plan(agent, "new", title="Finish", goal="finish", steps=["one"])
+    result = plan.plan(agent, "new", title="Finish", goal="finish")
     task_id = conn.execute("SELECT task_id FROM execution_bindings").fetchone()[0]
 
     missing = plan.plan(agent, "advance")
@@ -610,7 +632,7 @@ def test_handoff_replaces_current_step_summary_without_advancing(monkeypatch):
     )
     agent = _Agent()
     plan.plan(
-        agent, "new", title="Handoff", goal="resume safely", steps=["first", "second"]
+        agent, "new", title="Handoff", goal="resume safely"
     )
     task_id = conn.execute("SELECT task_id FROM execution_bindings").fetchone()[0]
 
@@ -640,7 +662,7 @@ def test_remind_never_labels_an_explicit_task_historical(monkeypatch):
     )
     agent = _Agent()
     plan.plan(
-        agent, "new", title="Work in progress", goal="finish it", steps=["keep working"]
+        agent, "new", title="Work in progress", goal="finish it"
     )
     task_id = conn.execute("SELECT task_id FROM execution_bindings").fetchone()[0]
 
@@ -663,12 +685,12 @@ def test_remind_shows_only_goal_and_active_step(monkeypatch):
         plan, "clarify_tool", lambda *_args, **_kwargs: '{"user_response":"Approve"}'
     )
     agent = _Agent()
+    _GEN_TITLES[:] = ["first do this", "then do that"]
     plan.plan(
         agent,
         "new",
         title="Two-step plan",
         goal="ship it",
-        steps=["first do this", "then do that"],
     )
     task_id = conn.execute("SELECT task_id FROM execution_bindings").fetchone()[0]
 
@@ -688,12 +710,12 @@ def test_continue_still_shows_every_step(monkeypatch):
         plan, "clarify_tool", lambda *_args, **_kwargs: '{"user_response":"Approve"}'
     )
     agent = _Agent()
+    _GEN_TITLES[:] = ["first do this", "then do that"]
     plan.plan(
         agent,
         "new",
         title="Two-step plan",
         goal="ship it",
-        steps=["first do this", "then do that"],
     )
     task_id = conn.execute("SELECT task_id FROM execution_bindings").fetchone()[0]
 
@@ -710,8 +732,9 @@ def test_continue_rebinds_session_and_agent_and_returns_step_summaries(monkeypat
         plan, "clarify_tool", lambda *_args, **_kwargs: '{"user_response":"Approve"}'
     )
     original = _Agent()
+    _GEN_TITLES[:] = ["first", "second"]
     plan.plan(
-        original, "new", title="Portable plan", goal="cross sessions", steps=["first", "second"]
+        original, "new", title="Portable plan", goal="cross sessions"
     )
     task_id = conn.execute("SELECT task_id FROM execution_bindings").fetchone()[0]
     plan.plan(original, "handoff", summary="Partial first step")
@@ -757,12 +780,12 @@ def test_active_plan_compression_context_is_read_only_and_summary_aware(monkeypa
         plan, "clarify_tool", lambda *_args, **_kwargs: '{"user_response":"Approve"}'
     )
     agent = _Agent()
+    _GEN_TITLES[:] = ["inspect", "implement"]
     plan.plan(
         agent,
         "new",
         title="Compression plan",
         goal="survive provider failure",
-        steps=["inspect", "implement"],
     )
     task_id = conn.execute("SELECT task_id FROM execution_bindings").fetchone()[0]
     plan.plan(agent, "handoff", summary="Inspection complete")
@@ -795,7 +818,7 @@ def test_continue_on_already_bound_plan_is_noop_and_steers_to_advance(monkeypatc
     )
     agent = _Agent()
     plan.plan(
-        agent, "new", title="No-op continue", goal="don't rebind", steps=["first", "second"]
+        agent, "new", title="No-op continue", goal="don't rebind"
     )
     task_id = conn.execute("SELECT task_id FROM execution_bindings").fetchone()[0]
     before = [tuple(row) for row in conn.execute(
@@ -876,8 +899,9 @@ def _start_plan(monkeypatch, agent, steps):
     monkeypatch.setattr(
         plan, "clarify_tool", lambda *_a, **_k: '{"user_response":"Approve"}'
     )
+    _GEN_TITLES[:] = list(steps)
     result = plan.plan(
-        agent, "new", title="Subject plan", goal="gate the compaction", steps=steps
+        agent, "new", title="Subject plan", goal="gate the compaction"
     )
     assert result.startswith("TASK APPROVED (t_")
     return conn

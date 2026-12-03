@@ -28,6 +28,27 @@ from hermes_cli.kanban_db import SCHEMA_SQL
 from tools import plan
 from tools import plan_binding_adapter
 
+
+# `plan new` generates its own steps (t_8d23f0ee step 10) — stub the
+# auxiliary generator for deterministic tests.
+_GEN_TITLES = ["work"]
+
+
+@pytest.fixture(autouse=True)
+def _auto_gen_steps(monkeypatch):
+    from hermes_cli.plan_generate import GeneratePlanOutcome
+
+    _GEN_TITLES[:] = ["work"]
+
+    def fake_gen(title, goal, *, timeout=None):
+        return GeneratePlanOutcome(
+            ok=True, titles=list(_GEN_TITLES), expansions=None
+        )
+
+    monkeypatch.setattr(
+        "hermes_cli.plan_generate.generate_plan_steps", fake_gen
+    )
+
 REVIEWER_SESSION = "20260906_194042_f0b3c774"
 WORKER_SESSION = "20261021_202440_b3b8141b"
 REVIEWER_LINE = f"Reviewer: zephyr (session_id={REVIEWER_SESSION})"
@@ -223,12 +244,12 @@ def test_delegate_wake_drops_tell_guidance_and_names_reviewer(monkeypatch):
 
     creator = _Agent("zephyr", REVIEWER_SESSION)
     worker = _Agent("ornith", WORKER_SESSION)
+    _GEN_TITLES[:] = ["init(): DB ready", "new_game + set_board"]
     plan.plan(
         creator,
         "new",
         title="Pente Run 4",
         goal="pente new() idempotent",
-        steps=["init(): DB ready", "new_game + set_board"],
         assignee="ornith",
     )
     task_id = conn.execute("SELECT id FROM tasks").fetchone()[0]
@@ -302,12 +323,12 @@ def test_plan_approval_routes_to_dispatcher_and_continue_gates_on_it(monkeypatch
     monkeypatch.setattr(plan, "clarify_tool", interactive_stub)
 
     worker = _Agent("ornith", WORKER_SESSION)
+    _GEN_TITLES[:] = ["Implement the list tell", "Implement the leaderboard tell"]
     out = plan.plan(
         worker,
         "new",
         title="list and leaderboard",
         goal="Implement the two remaining tell stubs",
-        steps=["Implement the list tell", "Implement the leaderboard tell"],
     )
     assert out.startswith("Plan awaiting approval"), out
     task_id = out.split("Plan awaiting approval (", 1)[1].split(")", 1)[0]
@@ -369,7 +390,7 @@ def test_self_created_top_level_plan_keeps_interactive_buttons(monkeypatch):
     wakes = []
     _fake_wake(monkeypatch, wakes)
     worker = _Agent("ornith", WORKER_SESSION)
-    out = plan.plan(worker, "new", title="My own plan", goal="g", steps=["one"])
+    out = plan.plan(worker, "new", title="My own plan", goal="g")
     assert out.startswith("TASK APPROVED"), out
     assert seen["choices"] == ["Approve", "Deny", "Yolo"]
     assert not wakes
@@ -384,7 +405,7 @@ def test_child_plan_inherits_parent_board(monkeypatch):
     monkeypatch.setattr("hermes_cli.profiles.profile_exists", lambda name: True)
     _fake_wake(monkeypatch)
     worker = _Agent("ornith", WORKER_SESSION)
-    out = plan.plan(worker, "new", title="child plan", goal="g", steps=["one"])
+    out = plan.plan(worker, "new", title="child plan", goal="g")
     task_id = out.split("(", 1)[1].split(")", 1)[0]
     board = conn.execute(
         "SELECT board FROM tasks WHERE id=?", (task_id,)
@@ -407,7 +428,8 @@ def test_expired_review_ask_is_recorded_as_nothing(monkeypatch):
     )
     monkeypatch.setattr(plan, "clarify_tool", lambda *a, **k: next(responses))
     worker = _Agent("ornith", WORKER_SESSION)
-    out = plan.plan(worker, "new", title="Self plan", goal="g", steps=["one", "two"])
+    _GEN_TITLES[:] = ["one", "two"]
+    out = plan.plan(worker, "new", title="Self plan", goal="g")
     assert out.startswith("TASK APPROVED"), out
     task_id = out.split("(", 1)[1].split(")", 1)[0]
     advanced = plan_binding_adapter.cmd_advance(worker, summary="step one complete")

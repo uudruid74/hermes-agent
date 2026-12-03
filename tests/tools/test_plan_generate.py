@@ -241,15 +241,6 @@ def test_goal_over_limit_refused_even_with_generated_steps(env):
     assert env.conn.execute("SELECT COUNT(*) AS c FROM tasks").fetchone()["c"] == 0
 
 
-def test_explicit_steps_bypass_generator(env):
-    result = _new(env, steps=["hand authored"])
-    assert result.startswith("TASK APPROVED (t_")
-    assert env.llm_calls == []
-    row = _task_row(env)
-    assert json.loads(row["task_steps"]) == ["hand authored"]
-    assert row["task_step_expansions"] is None
-
-
 def test_aux_generator_returns_empty_steps_refused(env):
     monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setattr(

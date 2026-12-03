@@ -15,6 +15,27 @@ from hermes_cli.kanban_db import SCHEMA_SQL
 from tools import plan
 
 
+# `plan new` generates its own steps (t_8d23f0ee step 10) — stub the
+# auxiliary generator for deterministic tests.
+_GEN_TITLES = ["work"]
+
+
+@pytest.fixture(autouse=True)
+def _auto_gen_steps(monkeypatch):
+    from hermes_cli.plan_generate import GeneratePlanOutcome
+
+    _GEN_TITLES[:] = ["work"]
+
+    def fake_gen(title, goal, *, timeout=None):
+        return GeneratePlanOutcome(
+            ok=True, titles=list(_GEN_TITLES), expansions=None
+        )
+
+    monkeypatch.setattr(
+        "hermes_cli.plan_generate.generate_plan_steps", fake_gen
+    )
+
+
 class _SessionDB:
     def get_compression_root(self, session_id):
         return "compression-root"
@@ -69,8 +90,9 @@ def env(monkeypatch):
 
 def _active_plan(env, steps=("do it",)):
     agent = _Agent()
+    _GEN_TITLES[:] = list(steps)
     result = plan.plan(
-        agent, "new", title="Bound plan", goal="Work it", steps=list(steps)
+        agent, "new", title="Bound plan", goal="Work it"
     )
     assert result.startswith("TASK APPROVED (t_")
     task_id = env.conn.execute("SELECT id FROM tasks").fetchone()["id"]

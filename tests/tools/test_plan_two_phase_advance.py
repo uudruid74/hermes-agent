@@ -4,10 +4,33 @@ from __future__ import annotations
 
 import sqlite3
 
+import pytest
+
 from hermes_cli.kanban_db import SCHEMA_SQL
 from tools import plan
 
 from tests.tools.test_plan_binding_adapter import _Agent, _FlexibleSessionDB
+
+
+# `plan new` generates its own steps (t_8d23f0ee step 10) — stub the
+# auxiliary generator for deterministic tests.
+_GEN_TITLES = ["work"]
+
+
+@pytest.fixture(autouse=True)
+def _auto_gen_steps(monkeypatch):
+    from hermes_cli.plan_generate import GeneratePlanOutcome
+
+    _GEN_TITLES[:] = ["work"]
+
+    def fake_gen(title, goal, *, timeout=None):
+        return GeneratePlanOutcome(
+            ok=True, titles=list(_GEN_TITLES), expansions=None
+        )
+
+    monkeypatch.setattr(
+        "hermes_cli.plan_generate.generate_plan_steps", fake_gen
+    )
 
 
 class _RepeatAgent(_Agent):
@@ -29,8 +52,9 @@ def _plan(monkeypatch, steps):
         plan, "clarify_tool", lambda *_a, **_k: '{"user_response":"Approve"}'
     )
     agent = _RepeatAgent()
+    _GEN_TITLES[:] = list(steps)
     plan.plan(
-        agent, "new", title="Two-phase", goal="Require proof", steps=list(steps)
+        agent, "new", title="Two-phase", goal="Require proof"
     )
     return conn, agent
 

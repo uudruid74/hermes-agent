@@ -7,6 +7,27 @@ from types import SimpleNamespace
 from tools import plan
 
 
+# `plan new` generates its own steps (t_8d23f0ee step 10) — stub the
+# auxiliary generator for deterministic tests.
+_GEN_TITLES = ["work"]
+
+
+@pytest.fixture(autouse=True)
+def _auto_gen_steps(monkeypatch):
+    from hermes_cli.plan_generate import GeneratePlanOutcome
+
+    _GEN_TITLES[:] = ["work"]
+
+    def fake_gen(title, goal, *, timeout=None):
+        return GeneratePlanOutcome(
+            ok=True, titles=list(_GEN_TITLES), expansions=None
+        )
+
+    monkeypatch.setattr(
+        "hermes_cli.plan_generate.generate_plan_steps", fake_gen
+    )
+
+
 class _SessionDB:
     def get_compression_root(self, session_id):
         assert session_id == "test-session"
@@ -73,7 +94,6 @@ def test_new_keeps_unavailable_clarify_as_pending_approval(monkeypatch):
         agent,
         title="Timeout regression",
         goal="Do not deny an unanswered plan",
-        steps=["Wait for approval"],
     )
 
     assert result.startswith("Plan awaiting approval (")
@@ -111,7 +131,6 @@ def test_new_activates_plan_after_an_approve_response(monkeypatch):
         agent,
         title="Approved plan",
         goal="Activate after approval",
-        steps=["Start work"],
     )
 
     assert result.startswith("TASK APPROVED (")
@@ -144,7 +163,6 @@ def test_new_links_approval_prompt_to_its_new_plan(monkeypatch):
         agent,
         title="Dashboard-linked plan",
         goal="Route approval through clarify_queue",
-        steps=["Wait for dashboard approval"],
     )
 
     task_id = conn.execute("SELECT id FROM tasks").fetchone()[0]
@@ -190,7 +208,6 @@ def test_new_activates_from_dashboard_queue_answer(tmp_path, monkeypatch):
         agent,
         title="Dashboard race plan",
         goal="Approve through clarify_queue",
-        steps=["Begin after dashboard approval"],
     )
 
     with sqlite3.connect(db_path) as conn:
