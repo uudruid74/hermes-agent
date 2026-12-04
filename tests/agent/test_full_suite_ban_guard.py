@@ -54,6 +54,30 @@ def test_bare_pytest_zero_args_is_banned(monkeypatch, tmp_path):
     _assert_ban(calls)
 
 
+def test_flag_only_invocation_is_banned(monkeypatch, tmp_path):
+    """`pytest -q` / `pytest --tb=no` / `pytest -x -q` — flags-only, no
+    path — collects the whole repo and must hard-exit instantly (zephyr's
+    38s leak). invocation_params.args contains flags too, so filter first."""
+    root = tmp_path / "tests"
+    root.mkdir()
+    calls = _capture(monkeypatch)
+    for flags in (["-q"], ["--tb=no"], ["-x", "-q"]):
+        calls = _capture(monkeypatch)
+        _guard_full_suite_invocation(flags, root)
+        _assert_ban(calls)
+
+
+def test_repo_root_path_is_banned(monkeypatch, tmp_path):
+    """`pytest .` / `pytest <repo-abs>` — same whole-repo walk as tests root."""
+    root = tmp_path / "tests"
+    root.mkdir()
+    monkeypatch.chdir(tmp_path)
+    for shape in (".", str(tmp_path)):
+        calls = _capture(monkeypatch)
+        _guard_full_suite_invocation([shape], root)
+        _assert_ban(calls)
+
+
 def test_positional_tests_arg_is_banned(monkeypatch, tmp_path):
     root = tmp_path / "tests"
     root.mkdir()

@@ -1051,21 +1051,26 @@ def _hard_exit_full_suite() -> None:
 def _guard_full_suite_invocation(args, root) -> None:
     """Ban full-suite invocation shapes before collection.
 
-    Uargs`` is the list of positional invocation args (``config.invocation_params.args``)
-    — flags are already consumed and never appear here. Banned: zero
-    positional args (bare ``pytest`` in the repo collects everything) and any
-    positional arg that resolves to the tests root itself (``tests``,
-    ``tests/``, ``./tests``, absolute, symlinked — ``resolve()`` covers all).
+    ``args`` is ``config.invocation_params.args`` — NOTE: it contains FLAGS
+    TOO (e.g. ``-q``), not just positional paths. Filter to positionals
+    first, then ban: zero positional args (bare ``pytest -q`` in the repo
+    collects everything), any positional arg resolving to the tests root
+    (``tests``, ``tests/``, ``./tests``, absolute, symlinked —
+    ``resolve()`` covers all), and any positional arg resolving to the repo
+    root itself (``pytest .`` — same walk).
     """
-    if not args:
+    positional = [a for a in args if not str(a).startswith("-")]
+    if not positional:
         _hard_exit_full_suite()
     root_resolved = Path(root).resolve()
-    for a in args:
+    repo_resolved = root_resolved.parent
+    for a in positional:
         try:
-            if Path(a).resolve() == root_resolved:
-                _hard_exit_full_suite()
+            p = Path(a).resolve()
         except Exception:
             continue
+        if p == root_resolved or p == repo_resolved:
+            _hard_exit_full_suite()
 
 
 def _guard_full_suite(items) -> None:
