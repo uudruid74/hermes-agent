@@ -1861,6 +1861,54 @@ def run_conversation(
             # The signature field helps maintain reasoning continuity
             api_messages.append(api_msg)
 
+        # ── Injection-as-tool-result (t_6fc6c9e0): recall delivered as a
+        #    synthetic assistant→tool pair, spliced AFTER the current-turn
+        #    user message. Tool-role content is definitionally non-command —
+        #    it cannot be misread as a live instruction. The payloads were
+        #    stashed by build_turn_context only when the memory.inject_as_tool_result
+        #    gate was on, so an empty attribute means the gate was off or no
+        #    recall happened (legacy user-message append already covered).
+        #    Pair ids are deterministic within the turn — same bytes on every
+        #    API-call iteration, keeping the provider prompt-cache prefix
+        #    byte-stable. codex_responses uses the Responses-API wire format
+        #    (no Chat Completions tool_calls rows), so skip it there.
+        _turn_payloads = getattr(agent, "_turn_memory_tool_results", None)
+        if _turn_payloads and agent._should_sanitize_tool_calls():
+            import hashlib as _hashlib
+            _turn_hash = _hashlib.sha256(
+                str(getattr(agent, "_current_turn_id", "")).encode("utf-8")
+            ).hexdigest()[:10]
+            for _n, _payload in enumerate(_turn_payloads):
+                _block_text = _payload.get("content", "")
+                if not _block_text:
+                    continue
+                _pair_id = f"memory_recall_{_turn_hash}_{_n}"
+                _assistant_row = {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": _pair_id,
+                            "type": "function",
+                            "function": {
+                                "name": "memory_recall",
+                                "arguments": json.dumps(
+                                    {"query": _payload.get("query", "")},
+                                    ensure_ascii=False,
+                                    separators=(",", ":"),
+                                ),
+                            },
+                        }
+                    ],
+                }
+                _tool_row = {
+                    "role": "tool",
+                    "tool_call_id": _pair_id,
+                    "content": _block_text,
+                }
+                _insert_at = current_turn_user_idx + 1 + (2 * _n)
+                api_messages[_insert_at:_insert_at] = [_assistant_row, _tool_row]
+
         # Build the final system message: cached prompt + ephemeral system prompt.
         # Ephemeral additions are API-call-time only (not persisted to session DB).
         # External recall context is injected into the user message, not the system
