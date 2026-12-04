@@ -1526,6 +1526,69 @@ def run_conversation(
             should_review_memory=_should_review_memory,
         )
 
+    # ── Injection-as-tool-result (t_6fc6c9e0): persist the synthetic pair ──
+    # Recall arrives as a synthetic assistant→tool pair spliced AFTER the
+    # current-turn user message. Tool-role content is definitionally
+    # non-command — it cannot be misread as a live instruction. Rows are
+    # marked display_kind="hidden" (interruption-checkpoint precedent):
+    # replayed to the provider byte-identically, invisible to every
+    # transcript surface (desktop/TUI/CLI). Seeding the LIVE messages
+    # list — not just the per-call api_messages copy — is what makes the
+    # prompt-cache invariant hold: what turn N sends is what turn N+1
+    # replays, because the pair is durable history, not an ephemeral
+    # inline splice that vanishes on the next turn and diverges the
+    # replayed prefix exactly at the splice point. codex_responses uses
+    # the Responses-API wire format (no Chat Completions tool_calls rows)
+    # and codex_app_server returns before this point; MoA replaces the
+    # built message list with a prepared request — skip seeding for all
+    # three so the pair never reaches those providers.
+    _turn_payloads = getattr(agent, "_turn_memory_tool_results", None)
+    if (
+        _turn_payloads
+        and agent._should_sanitize_tool_calls()
+        and agent.provider != "moa"
+        and 0 <= current_turn_user_idx < len(messages)
+    ):
+        import hashlib as _hashlib
+        _turn_hash = _hashlib.sha256(
+            str(getattr(agent, "_current_turn_id", "")).encode("utf-8")
+        ).hexdigest()[:10]
+        _insert_at = current_turn_user_idx + 1
+        for _n, _payload in enumerate(_turn_payloads):
+            _block_text = _payload.get("content", "")
+            if not _block_text:
+                continue
+            _pair_id = f"memory_recall_{_turn_hash}_{_n}"
+            _assistant_row = {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": _pair_id,
+                        "type": "function",
+                        "function": {
+                            "name": "memory_recall",
+                            "arguments": json.dumps(
+                                {"query": _payload.get("query", "")},
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                            ),
+                        },
+                    }
+                ],
+                "display_kind": "hidden",
+                "timestamp": time.time(),
+            }
+            _tool_row = {
+                "role": "tool",
+                "tool_call_id": _pair_id,
+                "content": _block_text,
+                "display_kind": "hidden",
+                "timestamp": time.time(),
+            }
+            messages[_insert_at:_insert_at] = [_assistant_row, _tool_row]
+            _insert_at += 2
+
     while (api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0) or agent._budget_grace_call:
         _redirect_text = agent._drain_pending_redirect()
         if _redirect_text:
@@ -1874,40 +1937,78 @@ def run_conversation(
         #    (no Chat Completions tool_calls rows), so skip it there.
         _turn_payloads = getattr(agent, "_turn_memory_tool_results", None)
         if _turn_payloads and agent._should_sanitize_tool_calls():
-            import hashlib as _hashlib
-            _turn_hash = _hashlib.sha256(
-                str(getattr(agent, "_current_turn_id", "")).encode("utf-8")
-            ).hexdigest()[:10]
-            for _n, _payload in enumerate(_turn_payloads):
-                _block_text = _payload.get("content", "")
-                if not _block_text:
-                    continue
-                _pair_id = f"memory_recall_{_turn_hash}_{_n}"
-                _assistant_row = {
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [
+            # Idempotence guard: once the pair rows are persisted into
+            # `messages` (below), later iterations of this turn rebuild
+            # api_messages from `messages` — the rows flow through naturally.
+            # Re-splicing would duplicate them.
+            _next_row = (
+                messages[current_turn_user_idx + 1]
+                if current_turn_user_idx + 1 < len(messages)
+                else None
+            )
+            _already_spliced = bool(
+                _next_row
+                and isinstance(_next_row, dict)
+                and _next_row.get("role") == "assistant"
+                and isinstance(_next_row.get("tool_calls"), list)
+                and _next_row["tool_calls"]
+                and str(_next_row["tool_calls"][0].get("id", "")).startswith(
+                    "memory_recall_"
+                )
+            )
+            if not _already_spliced:
+                import hashlib as _hashlib
+                _turn_hash = _hashlib.sha256(
+                    str(getattr(agent, "_current_turn_id", "")).encode("utf-8")
+                ).hexdigest()[:10]
+                for _n, _payload in enumerate(_turn_payloads):
+                    _block_text = _payload.get("content", "")
+                    if not _block_text:
+                        continue
+                    _pair_id = f"memory_recall_{_turn_hash}_{_n}"
+                    _assistant_row = {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": _pair_id,
+                                "type": "function",
+                                "function": {
+                                    "name": "memory_recall",
+                                    "arguments": json.dumps(
+                                        {"query": _payload.get("query", "")},
+                                        ensure_ascii=False,
+                                        separators=(",", ":"),
+                                    ),
+                                },
+                            }
+                        ],
+                    }
+                    _tool_row = {
+                        "role": "tool",
+                        "tool_call_id": _pair_id,
+                        "content": _block_text,
+                    }
+                    _insert_at = current_turn_user_idx + 1 + (2 * _n)
+                    api_messages[_insert_at:_insert_at] = [_assistant_row, _tool_row]
+                    # Persist the pair (display_kind="hidden") so the NEXT turn
+                    # replays the exact bytes (prompt-cache invariant). Hidden
+                    # rows are replayed to the provider but dropped by every
+                    # transcript surface — same pattern as the interruption
+                    # scaffold and compaction-reference rows.
+                    _persisted_pair = [
                         {
-                            "id": _pair_id,
-                            "type": "function",
-                            "function": {
-                                "name": "memory_recall",
-                                "arguments": json.dumps(
-                                    {"query": _payload.get("query", "")},
-                                    ensure_ascii=False,
-                                    separators=(",", ":"),
-                                ),
-                            },
-                        }
-                    ],
-                }
-                _tool_row = {
-                    "role": "tool",
-                    "tool_call_id": _pair_id,
-                    "content": _block_text,
-                }
-                _insert_at = current_turn_user_idx + 1 + (2 * _n)
-                api_messages[_insert_at:_insert_at] = [_assistant_row, _tool_row]
+                            **_assistant_row,
+                            "display_kind": "hidden",
+                            "timestamp": time.time(),
+                        },
+                        {
+                            **_tool_row,
+                            "display_kind": "hidden",
+                            "timestamp": time.time(),
+                        },
+                    ]
+                    messages[_insert_at:_insert_at] = _persisted_pair
 
         # Build the final system message: cached prompt + ephemeral system prompt.
         # Ephemeral additions are API-call-time only (not persisted to session DB).

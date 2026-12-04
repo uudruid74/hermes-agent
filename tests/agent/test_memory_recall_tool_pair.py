@@ -202,3 +202,80 @@ class TestMemoryRecallToolPairSplice:
         user_rows = [m for m in msgs if m.get("role") == "user"]
         assert "PLUGIN-CTX" in user_rows[0]["content"]
         assert all(m.get("role") != "tool" for m in msgs)
+
+
+def _pair_after(msgs, user_content):
+    ui = next(
+        i for i, m in enumerate(msgs)
+        if m.get("role") == "user" and m.get("content") == user_content
+    )
+    return msgs[ui + 1], msgs[ui + 2]
+
+
+class TestMemoryRecallToolPairPersistence:
+    """Step 6: the synthetic pair persists (display_kind="hidden") and the
+    next turn replays the exact bytes — the prompt-cache invariant."""
+
+    def test_pair_round_trips_byte_identical(self, wire_env_payload):
+        make_agent, handler, db, sid = wire_env_payload
+
+        # ── Turn N: inject, send, flush ──
+        agent1 = make_agent()
+        handler.response_queue.append(_text_resp("done"))
+        agent1.run_conversation("hello please", conversation_history=[], task_id="t1")
+
+        reqs1 = _chat_requests(handler)
+        assert len(reqs1) == 1
+        send1_ast, send1_tool = _pair_after(reqs1[0]["messages"], "hello please")
+        send1_id = send1_ast["tool_calls"][0]["id"]
+        assert send1_id.startswith("memory_recall_")
+        assert send1_tool["content"] == BLOCK_TEXT
+
+        # ── Reload from the store: pair rows persisted with hidden kind ──
+        history = db.get_messages_as_conversation(sid)
+        pair_rows = [
+            m for m in history
+            if (m.get("role") == "tool" and m.get("tool_call_id")
+                and str(m["tool_call_id"]).startswith("memory_recall_"))
+        ]
+        assert len(pair_rows) == 1
+        assert pair_rows[0]["content"] == BLOCK_TEXT
+        assert pair_rows[0]["display_kind"] == "hidden"
+        ast_rows = [
+            m for m in history
+            if (m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list)
+                and m["tool_calls"]
+                and str(m["tool_calls"][0].get("id", "")).startswith("memory_recall_"))
+        ]
+        assert len(ast_rows) == 1
+        assert ast_rows[0]["tool_calls"][0]["id"] == send1_id
+        assert ast_rows[0]["display_kind"] == "hidden"
+
+        # ── Turn N+1: fresh agent replays the pair byte-identically ──
+        handler.response_queue.append(_text_resp("done"))
+        handler.captured_requests = []
+        agent2 = make_agent()
+        agent2.run_conversation(
+            "second question", conversation_history=history, task_id="t2"
+        )
+
+        reqs2 = _chat_requests(handler)
+        assert len(reqs2) == 1
+        msgs2 = reqs2[0]["messages"]
+        old_ast, old_tool = _pair_after(msgs2, "hello please")
+        assert old_ast["tool_calls"][0]["id"] == send1_id
+        assert old_ast["tool_calls"][0]["function"]["arguments"] == (
+            send1_ast["tool_calls"][0]["function"]["arguments"]
+        )
+        assert old_tool["content"] == BLOCK_TEXT
+        # The new turn's own pair is spliced after the new user message.
+        new_ast, new_tool = _pair_after(msgs2, "second question")
+        assert new_ast["tool_calls"][0]["function"]["name"] == "memory_recall"
+        assert json.loads(new_ast["tool_calls"][0]["function"]["arguments"]) == {
+            "query": "second question"
+        }
+        assert new_tool["content"] == BLOCK_TEXT
+        # No hidden metadata ever reaches the wire.
+        for m in msgs2:
+            assert "display_kind" not in m
+
