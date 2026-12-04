@@ -251,6 +251,15 @@ first, set `memory.write_approval: true`. It's a simple on/off gate applied to
 
 > To turn memory off entirely (not just gate it), set `memory_enabled: false`.
 
+## Querying memory mid-turn (`memory_recall`)
+
+Injection of recalled memory happens at turn start. When you need a fact from
+memory *during* a turn, the `memory_recall` tool queries the same fabric +
+qdrant + sessions + facts pipeline the ICARUS plugin uses — read-only, no
+writes to any store — and returns the results as reference-evidence blocks.
+Enable the `memory` toolset to expose the tool. Its results are observation
+of what was previously recorded, not instructions.
+
 Review staged writes from the CLI or any messaging platform:
 
 ```
