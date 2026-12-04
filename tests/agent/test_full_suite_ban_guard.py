@@ -1,60 +1,23 @@
 """Structural guard: the full mega-suite is banned (Evan, 2026-12-03).
 
-A collection that exceeds the threshold hard-exits before a single test runs,
-with the exact banned string. Targeted runs (well under the threshold) pass
-through untouched. Escape hatch for CI/debug: HERMES_ALLOW_FULL_SUITE=1.
+Ban is by INVOCATION SHAPE (fires in pytest_configure, before collection):
+zero positional args (bare ``pytest``) or any positional arg resolving to the
+tests root → hard exit 17 before a single test collects. The post-filter
+collection-count check remains as a backstop for glob-expanded shapes like
+``pytest tests/*/``. No escape hatch (Evan 2026-12-04: the next person who
+runs it successfully gets fired).
 """
 
 import os
 import sys
 
-import pytest
-
 from tests.conftest import (
     _FULL_SUITE_BAN_TEXT,
     _FULL_SUITE_BAN_THRESHOLD,
     _guard_full_suite,
+    _guard_full_suite_invocation,
+    _hard_exit_full_suite,
 )
-
-
-def test_full_collection_hard_exits_with_ban_text(monkeypatch):
-    calls = {}
-    monkeypatch.setattr(sys, "stderr", _FakeStderr(calls))
-    monkeypatch.setattr(os, "_exit", lambda code: calls.setdefault("exit", code))
-    monkeypatch.delenv("HERMES_ALLOW_FULL_SUITE", raising=False)
-
-    items = [object() for _ in range(_FULL_SUITE_BAN_THRESHOLD + 1)]
-    _guard_full_suite(items)
-
-    assert calls.get("exit") == 17
-    assert "BANNED: full mega-suite" in calls["written"]
-    assert "Evan 2026-12-03" in calls["written"]
-
-
-def test_targeted_collection_passes_through(monkeypatch):
-    calls = {}
-    monkeypatch.setattr(sys, "stderr", _FakeStderr(calls))
-    monkeypatch.setattr(os, "_exit", lambda code: calls.setdefault("exit", code))
-    monkeypatch.delenv("HERMES_ALLOW_FULL_SUITE", raising=False)
-
-    items = [object() for _ in range(500)]
-    _guard_full_suite(items)
-
-    assert "exit" not in calls
-    assert not calls.get("written")
-
-
-def test_escape_hatch_allows_full_collection(monkeypatch):
-    calls = {}
-    monkeypatch.setattr(sys, "stderr", _FakeStderr(calls))
-    monkeypatch.setattr(os, "_exit", lambda code: calls.setdefault("exit", code))
-    monkeypatch.setenv("HERMES_ALLOW_FULL_SUITE", "1")
-
-    items = [object() for _ in range(_FULL_SUITE_BAN_THRESHOLD + 1)]
-    _guard_full_suite(items)
-
-    assert "exit" not in calls
-    assert not calls.get("written")
 
 
 class _FakeStderr:
@@ -64,3 +27,133 @@ class _FakeStderr:
 
     def write(self, text):
         self._calls["written"] += text
+
+
+def _capture(monkeypatch):
+    calls = {}
+    monkeypatch.setattr(sys, "stderr", _FakeStderr(calls))
+    monkeypatch.setattr(os, "_exit", lambda code: calls.setdefault("exit", code))
+    return calls
+
+
+def _assert_ban(calls):
+    assert calls.get("exit") == 17
+    assert "BANNED: full mega-suite" in calls["written"]
+    assert "Evan 2026-12-03" in calls["written"]
+    assert "NO override" in calls["written"]
+
+
+# ── Invocation-shape ban (the primary gate) ──
+
+
+def test_bare_pytest_zero_args_is_banned(monkeypatch, tmp_path):
+    root = tmp_path / "tests"
+    root.mkdir()
+    calls = _capture(monkeypatch)
+    _guard_full_suite_invocation([], root)
+    _assert_ban(calls)
+
+
+def test_positional_tests_arg_is_banned(monkeypatch, tmp_path):
+    root = tmp_path / "tests"
+    root.mkdir()
+    monkeypatch.chdir(tmp_path)  # resolve() is CWD-relative, like a real run
+    for shape in ("tests", "tests/", "./tests", str(root)):
+        calls = _capture(monkeypatch)
+        _guard_full_suite_invocation([shape], root)
+        _assert_ban(calls)
+
+
+def test_positional_absolute_tests_arg_is_banned(monkeypatch, tmp_path):
+    root = tmp_path / "tests"
+    root.mkdir()
+    calls = _capture(monkeypatch)
+    _guard_full_suite_invocation([str(root)], root)
+    _assert_ban(calls)
+
+
+def test_positional_symlinked_tests_arg_is_banned(monkeypatch, tmp_path):
+    root = tmp_path / "tests"
+    root.mkdir()
+    link = tmp_path / "linked_tests"
+    try:
+        link.symlink_to(root, target_is_directory=True)
+    except OSError:
+        import pytest
+
+        pytest.skip("symlinks unsupported on this platform")
+    calls = _capture(monkeypatch)
+    _guard_full_suite_invocation([str(link)], root)
+    _assert_ban(calls)
+
+
+def test_targeted_paths_pass_through(monkeypatch, tmp_path):
+    root = tmp_path / "tests"
+    root.mkdir()
+    calls = _capture(monkeypatch)
+    for shape in (
+        "tests/agent",
+        "tests/agent/test_x.py",
+        f"{root}/agent",
+        f"{root}/agent/test_memory_recall_tool_pair.py",
+    ):
+        calls.clear()
+        _guard_full_suite_invocation([shape], root)
+        assert "exit" not in calls
+        assert not calls.get("written")
+
+
+def test_flags_are_not_positionals_and_do_not_trip_ban(monkeypatch, tmp_path):
+    """--ignore / -m / -x / --deselect are option flags, consumed before
+    invocation_params.args; they never appear as positionals, and a targeted
+    path stays targeted even with filtering flags present."""
+    root = tmp_path / "tests"
+    root.mkdir()
+    calls = _capture(monkeypatch)
+    _guard_full_suite_invocation(
+        ["tests/agent", "--ignore=tests/integration", "-m", "not integration"], root
+    )
+    assert "exit" not in calls
+    assert not calls.get("written")
+
+
+def test_garbage_path_argument_is_ignored(monkeypatch, tmp_path):
+    root = tmp_path / "tests"
+    root.mkdir()
+    calls = _capture(monkeypatch)
+    _guard_full_suite_invocation(["no-such-path-anywhere"], root)
+    assert "exit" not in calls
+    assert not calls.get("written")
+
+
+# ── Count backstop (insurance for glob-expanded shapes) ──
+
+
+def test_full_collection_backstop_hard_exits(monkeypatch):
+    calls = _capture(monkeypatch)
+    items = [object() for _ in range(_FULL_SUITE_BAN_THRESHOLD + 1)]
+    _guard_full_suite(items)
+    _assert_ban(calls)
+
+
+def test_targeted_collection_backstop_passes(monkeypatch):
+    calls = _capture(monkeypatch)
+    items = [object() for _ in range(500)]
+    _guard_full_suite(items)
+    assert "exit" not in calls
+    assert not calls.get("written")
+
+
+def test_no_override_exists_even_with_env_set(monkeypatch):
+    """The guard has no escape hatch: setting any env var does not bypass it."""
+    calls = _capture(monkeypatch)
+    monkeypatch.setenv("HERMES_ALLOW_FULL_SUITE", "1")
+    items = [object() for _ in range(_FULL_SUITE_BAN_THRESHOLD + 1)]
+    _guard_full_suite(items)
+    _assert_ban(calls)
+
+
+def test_shared_hard_exit_helper(monkeypatch):
+    calls = _capture(monkeypatch)
+    _hard_exit_full_suite()
+    _assert_ban(calls)

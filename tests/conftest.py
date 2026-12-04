@@ -979,6 +979,14 @@ _ALLOW_MACOS_KEYCHAIN_MARK = "allow_macos_keychain"
 def pytest_configure(config):  # noqa: D401 — pytest hook
     """Register markers used by hermetic conftest."""
     _ban_full_kanban_monster(config)
+    # Full-suite shape ban — fires BEFORE collection (instant), so a banned
+    # invocation never even starts collecting ~22k items.
+    _invocation_args = list(
+        getattr(getattr(config, "invocation_params", None), "args", None) or []
+    )
+    _guard_full_suite_invocation(
+        _invocation_args, Path(config.rootpath) / "tests"
+    )
     config.addinivalue_line(
         "markers",
         f"{_LIVE_SYSTEM_GUARD_BYPASS_MARK}: bypass the live-system guard "
@@ -1015,24 +1023,56 @@ def pytest_configure(config):  # noqa: D401 — pytest hook
 # BANNED full-suite guard (Evan, 2026-12-03): never run the entire tests/
 # tree. It is ~22k tests, red with pre-existing failures, and takes >12 min
 # while hammering the machine. Targeted suites only. This is STRUCTURAL
-# enforcement of the standing rule: a full collection hard-exits before a
-# single test runs. Escape hatch for CI/debug: HERMES_ALLOW_FULL_SUITE=1.
+# enforcement of the standing rule. No escape hatch — EVAN 2026-12-04: the
+# next person who runs the full suite successfully gets fired, so there is
+# deliberately NO override. It is truly impossible.
+#
+# Ban by INVOCATION SHAPE (zephyr's diagnosis, 2026-12-04), not collected
+# count: `--ignore` / `-m` / `-x` / `--deselect` filter the collection
+# BELOW any count threshold, so a count-only guard is routinely bypassed.
+# Shape ban fires in pytest_configure BEFORE collection (instant, no 22k
+# collection first). The count check remains as a BACKSTOP for shapes like
+# `pytest tests/*/` where a shell glob expands to every subdir and no single
+# arg equals the tests root.
 _FULL_SUITE_BAN_THRESHOLD = 10_000
 _FULL_SUITE_BAN_TEXT = (
     "BANNED: full mega-suite (Evan 2026-12-03). Never run the whole tests/ "
     "tree (~22k tests, >12 min, red baseline). Run TARGETED suites via "
     "hermes-test-cow, e.g.: hermes-test-cow /home/ekl/.hermes/hermes-agent "
-    "<suite> -q. Set HERMES_ALLOW_FULL_SUITE=1 to override."
+    "<suite> -q. There is NO override for this guard."
 )
 
 
-def _guard_full_suite(items) -> None:
-    if os.environ.get("HERMES_ALLOW_FULL_SUITE") == "1":
-        return
-    if len(items) < _FULL_SUITE_BAN_THRESHOLD:
-        return
+def _hard_exit_full_suite() -> None:
     sys.stderr.write("\n" + _FULL_SUITE_BAN_TEXT + "\n")
     os._exit(17)
+
+
+def _guard_full_suite_invocation(args, root) -> None:
+    """Ban full-suite invocation shapes before collection.
+
+    Uargs`` is the list of positional invocation args (``config.invocation_params.args``)
+    — flags are already consumed and never appear here. Banned: zero
+    positional args (bare ``pytest`` in the repo collects everything) and any
+    positional arg that resolves to the tests root itself (``tests``,
+    ``tests/``, ``./tests``, absolute, symlinked — ``resolve()`` covers all).
+    """
+    if not args:
+        _hard_exit_full_suite()
+    root_resolved = Path(root).resolve()
+    for a in args:
+        try:
+            if Path(a).resolve() == root_resolved:
+                _hard_exit_full_suite()
+        except Exception:
+            continue
+
+
+def _guard_full_suite(items) -> None:
+    """Backstop: post-filter collection count still over the ban threshold."""
+    if len(items) < _FULL_SUITE_BAN_THRESHOLD:
+        return
+    _hard_exit_full_suite()
 
 
 def pytest_collection_modifyitems(config, items):  # noqa: D401 — pytest hook
