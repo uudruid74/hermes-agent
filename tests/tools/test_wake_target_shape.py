@@ -177,26 +177,89 @@ def test_worker_binding_chatless_keeps_cli_notice_shape(profile_home, monkeypatc
     assert target == "ornith:cli:sess-chatless"
 
 
-def test_worker_binding_unresolvable_falls_back_to_bare(profile_home, monkeypatch):
-    """Rule 2: an id that names no session row is never woken — the bare
-    profile (DM) fallback, never ``:cli:<dead-id>``."""
+def test_worker_binding_unresolvable_falls_back_to_origin_chat(profile_home, monkeypatch):
+    """A dead/unresolvable binding root must not strand the wake in the DM:
+    the origin routing row is the source of truth pre-binding (t_51ed704e)."""
     _origin(monkeypatch, platform="telegram", chat_id="8900123006", profile="gopher")
     conn = _conn_with_bindings()
     _bind(conn, "ornith", "no-such-session", "t_1098032b")
     target = kanban_db.wake_target_for(conn, "t_1098032b", "ornith")
-    assert target == "ornith"
+    assert target == "ornith:telegram:8900123006"
 
 
-def test_worker_without_any_binding_falls_back_to_bare(profile_home, monkeypatch):
-    """Unchanged fallback: no binding, no sessions.task_id -> bare profile."""
-    _origin(monkeypatch, platform="telegram", chat_id="8900123006", profile="gopher")
-    target = kanban_db.wake_target_for(_conn_with_bindings(), "t_1098032b", "ornith")
-    assert target == "ornith"
+def test_worker_without_any_binding_shared_topic_wakes_the_topic(profile_home, monkeypatch):
+    """t_51ed704e regression: a shared-topic origin with no binding and no
+    live worker session must wake the TOPIC — never the bare-profile DM.
+    The worker's `plan continue` then runs in the topic and the plan binds
+    to the topic lineage by construction."""
+    _origin(
+        monkeypatch,
+        platform="telegram",
+        chat_id="-1004406953125",
+        profile="zephyr",
+    )
+    target = kanban_db.wake_target_for(_conn_with_bindings(), "t_6fc6c9e0", "neo")
+    assert target == "neo:telegram:-1004406953125"
 
 
-def test_worker_binding_missing_table_degrades_to_bare(profile_home, monkeypatch):
+def test_worker_without_any_binding_shared_topic_keeps_thread(profile_home, monkeypatch):
+    _origin(
+        monkeypatch,
+        platform="telegram",
+        chat_id="-1004406953125",
+        profile="zephyr",
+    )
+    monkeypatch.setattr(
+        kanban_db,
+        "get_origin_routing",
+        lambda _c, _t: {
+            "platform": "telegram",
+            "chat_id": "-1004406953125",
+            "thread_id": "6",
+            "chat_type": "group",
+            "profile": "zephyr",
+        },
+    )
+    target = kanban_db.wake_target_for(_conn_with_bindings(), "t_6fc6c9e0", "neo")
+    assert target == "neo:telegram:-1004406953125:6"
+
+
+def test_worker_without_any_binding_chatless_origin_keeps_bare(profile_home, monkeypatch):
+    """Chatless origins (session/CLI/cron/missing) still fall back to the
+    bare profile — the only surviving home/DM fallback."""
+    _origin(monkeypatch, platform="session", chat_id="sess-live", profile="zephyr")
+    target = kanban_db.wake_target_for(_conn_with_bindings(), "t_x", "neo")
+    assert target == "neo"
+
+
+def test_worker_without_any_binding_private_dm_origin_keeps_bare(profile_home, monkeypatch):
+    """A private-DM origin is not a SHARED chat — bare-profile fallback
+    survives (spec: shared = platform + chat_id + not a private DM)."""
+    monkeypatch.setattr(
+        kanban_db,
+        "get_origin_routing",
+        lambda _c, _t: {
+            "platform": "telegram",
+            "chat_id": "8900123006",
+            "thread_id": "",
+            "chat_type": "private",
+            "profile": "zephyr",
+        },
+    )
+    target = kanban_db.wake_target_for(_conn_with_bindings(), "t_x", "neo")
+    assert target == "neo"
+
+
+def test_worker_without_any_binding_missing_origin_keeps_bare(profile_home, monkeypatch):
+    monkeypatch.setattr(kanban_db, "get_origin_routing", lambda _c, _t: None)
+    target = kanban_db.wake_target_for(_conn_with_bindings(), "t_x", "neo")
+    assert target == "neo"
+
+
+def test_worker_binding_missing_table_degrades_to_origin_chat(profile_home, monkeypatch):
     """t_853aa789 tolerance: a schema without execution_bindings must not
-    raise out of wake resolution."""
+    raise out of wake resolution — and a chat origin still wins over the
+    bare-profile fallback (t_51ed704e)."""
     _origin(monkeypatch, platform="telegram", chat_id="8900123006", profile="gopher")
     target = kanban_db.wake_target_for(_conn(), "t_1098032b", "ornith")
-    assert target == "ornith"
+    assert target == "ornith:telegram:8900123006"

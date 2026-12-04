@@ -701,3 +701,73 @@ def test_dispatch_records_wake_fired_when_fallback_spawns(monkeypatch):
         loop.call_soon_threadsafe(loop.stop)
 
     assert rec["marks"] == [("jid-spawn", True, None, WAKE_FIRED_STATUS)]
+
+
+# ---------------------------------------------------------------------------
+# t_51ed704e: duplicate wake rows — session-env injection into the CLI-wake
+# subprocess. Centralized in _bridge_cli_wake so EVERY call site (cron,
+# binding wakes) gets the injection: the child `hermes send -t` must see
+# the live session env for its same-topic visible-copy suppression to fire,
+# or one wake posts two rows (mirrors t_713f3ec7).
+# ---------------------------------------------------------------------------
+
+
+def _capture_bridge(monkeypatch):
+    import subprocess
+
+    captured = {}
+
+    def fake_run(argv, **kw):
+        captured["argv"] = argv
+        captured["env"] = kw.get("env")
+        return subprocess.CompletedProcess(
+            argv, 0, stdout='{"status": "delivered"}', stderr=""
+        )
+
+    monkeypatch.setattr("cron.scheduler.subprocess.run", fake_run)
+    return captured
+
+
+def test_bridge_injects_session_env_when_none_supplied(monkeypatch):
+    from cron.scheduler import _bridge_cli_wake
+
+    captured = _capture_bridge(monkeypatch)
+
+    def fake_inject(env):
+        env["HERMES_SESSION_PLATFORM"] = "telegram"
+        env["HERMES_SESSION_CHAT_ID"] = "-1004406953125"
+        env["HERMES_SESSION_THREAD_ID"] = "6"
+
+    monkeypatch.setattr(
+        "tools.environments.local._inject_session_context_env", fake_inject
+    )
+
+    ok = _bridge_cli_wake("neo:telegram:-1004406953125:6", "wake body")
+    assert ok is True
+    env = captured["env"]
+    assert env is not None, "subprocess must receive an explicit env"
+    assert env["HERMES_SESSION_PLATFORM"] == "telegram"
+    assert env["HERMES_SESSION_CHAT_ID"] == "-1004406953125"
+    assert env["HERMES_SESSION_THREAD_ID"] == "6"
+
+
+def test_bridge_augments_caller_provided_env(monkeypatch):
+    from cron.scheduler import _bridge_cli_wake
+
+    captured = _capture_bridge(monkeypatch)
+
+    def fake_inject(env):
+        env["HERMES_SESSION_PLATFORM"] = "telegram"
+
+    monkeypatch.setattr(
+        "tools.environments.local._inject_session_context_env", fake_inject
+    )
+
+    caller_env = {"CUSTOM": "1"}
+    ok = _bridge_cli_wake(
+        "neo:telegram:-1004406953125:6", "wake body", env=caller_env
+    )
+    assert ok is True
+    env = captured["env"]
+    assert env["CUSTOM"] == "1", "caller env vars must survive"
+    assert env["HERMES_SESSION_PLATFORM"] == "telegram"

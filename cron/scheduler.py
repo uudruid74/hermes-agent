@@ -3295,6 +3295,26 @@ def _bridge_cli_wake(
         return False
     _target = str(target)
 
+    # H7 twin-row family (t_713f3ec7 / t_51ed704e): the child
+    # `hermes send -t` must see the live session env (platform/chat/thread)
+    # so its same-topic visible-copy suppression fires — otherwise the
+    # visible copy posts into the same topic and the target's gateway
+    # ingests it as a second user row (one wake = two rows). Bridge the
+    # session ContextVars onto the child env with the same mechanism every
+    # other subprocess uses (tools/environments/local.py). Centralized here
+    # so EVERY call site (cron, binding wakes, ...) gets the injection —
+    # class, not instance.
+    if env is None:
+        env = os.environ.copy()
+    else:
+        env = dict(env)
+    try:
+        from tools.environments.local import _inject_session_context_env
+
+        _inject_session_context_env(env)
+    except Exception:
+        pass
+
     try:
         proc = subprocess.run(
             # ``--json`` is what makes the delivery check below real. Without

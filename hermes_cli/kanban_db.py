@@ -3994,6 +3994,7 @@ def wake_target_for(conn: sqlite3.Connection, task_id: str, recipient: str) -> s
     chat_id = str(origin.get("chat_id") or "").strip()
     platform = str(origin.get("platform") or "").strip().lower()
     thread_id = str(origin.get("thread_id") or "").strip()
+    chat_type = str(origin.get("chat_type") or "").strip().lower()
 
     if chat_id and origin_profile and origin_profile.casefold() == recipient.casefold():
         if platform == "session":
@@ -4028,11 +4029,30 @@ def wake_target_for(conn: sqlite3.Connection, task_id: str, recipient: str) -> s
             # shape does NOT inject into the named session — the wake copy
             # posts to the profile's HOME session and the worker never sees
             # it. ``session_wake_target`` already keeps ``:cli:`` for
-            # genuinely chatless live sessions; when it resolves to None the
-            # id is unresolvable and rule 2 says fall back to the bare
-            # profile (the DM) — never ``:cli:<dead-id>``.
+            # genuinely chatless live sessions.
             target = session_wake_target(recipient, live)
-            return target or recipient
+            if target:
+                return target
+            # Rule 2: an id that names no live session is never woken as
+            # ``:cli:<dead-id>`` — fall through to the origin-chat fallback
+            # (t_51ed704e), never the DM, when a chat origin exists.
+        elif live:
+            # Self-echo guard (t_0bae723b): never wake the acting session.
+            return recipient
+        # No usable live worker session (t_51ed704e): a task whose origin is
+        # a real SHARED chat must wake that chat — the worker runs
+        # `plan continue` THERE and the plan binds to the topic lineage by
+        # construction. The bare-profile (home/DM) fallback survives ONLY for
+        # genuinely chatless origins (platform == "session", CLI/cron, or
+        # missing origin) and private-DM origins. A shared-topic origin must
+        # NEVER fall back to the DM: that misbinds the plan into the DM
+        # session.
+        if chat_id and platform and platform != "session" and chat_type != "private":
+            target = f"{recipient}:{platform}:{chat_id}"
+            if thread_id:
+                target = f"{target}:{thread_id}"
+            return target
+        return recipient
     return recipient
 
 
