@@ -94,6 +94,8 @@ class _FakeAgent:
         # Records _cached_system_prompt at the moment _ensure_db_session()
         # is called (regression guard for #45499 turn-setup ordering).
         self._ensure_db_prompt_at_call = "<unset>"
+        # Injection-as-tool-result (t_6fc6c9e0): assigned fresh at turn start.
+        self._turn_memory_tool_results = []
 
     def _warn_context_overflow_blocked(self, reason, preflight_tokens, threshold_tokens):
         # Mirror the real AIAgent helper so tests can assert the warning fired.

@@ -1234,6 +1234,21 @@ def build_turn_context(
 
     # Plugin hook: pre_llm_call (context injected into user message, not system prompt).
     plugin_user_context = ""
+    # ── Injection-as-tool-result (t_6fc6c9e0) ──
+    # pre_llm_call may return a structured memory_tool_result payload; the
+    # conversation loop splices it in as a synthetic assistant→tool pair. Clear
+    # the collection at the top of each turn so a stale payload from a
+    # previous turn can't leak into this one.
+    agent._turn_memory_tool_results = []
+    try:
+        from hermes_cli.config import load_config_readonly as _load_config_readonly
+        _inject_as_tool_result = bool(
+            _load_config_readonly()
+            .get("memory", {})
+            .get("inject_as_tool_result", True)
+        )
+    except Exception:
+        _inject_as_tool_result = True
     try:
         from hermes_cli.lifecycle import invoke_hook as _invoke_hook
         _pre_results = _invoke_hook(
@@ -1264,6 +1279,16 @@ def build_turn_context(
             _spill_config_cached = None
         for r in _pre_results:
             _piece: str = ""
+            # Structured payload present (and gate on): stash it for the
+            # conversation loop's synthetic tool pair and skip flattening
+            # its bytes into plugin_user_context — no double injection.
+            if (
+                _inject_as_tool_result
+                and isinstance(r, dict)
+                and r.get("memory_tool_result")
+            ):
+                agent._turn_memory_tool_results.append(r["memory_tool_result"])
+                continue
             if isinstance(r, dict) and r.get("context"):
                 _piece = str(r["context"])
             elif isinstance(r, str) and r.strip():
