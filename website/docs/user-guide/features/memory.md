@@ -234,6 +234,7 @@ memory:
   memory_char_limit: 2200   # ~800 tokens
   user_char_limit: 1375     # ~500 tokens
   write_approval: false     # false = write freely (default) | true = require approval
+  inject_as_tool_result: true   # deliver recall as tool-role pairs (default) | false = legacy user-message append
 ```
 
 ## Controlling memory writes (`write_approval`)

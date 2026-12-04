@@ -1681,6 +1681,13 @@ DEFAULT_CONFIG = {
         "write_approval": False,
         "memory_char_limit": 2200,   # ~800 tokens at 2.75 chars/token
         "user_char_limit": 1375,     # ~500 tokens at 2.75 chars/token
+        # Deliver recalled memory as synthetic tool_result pairs (a hidden
+        # assistant row with tool_calls: [memory_recall(query)] plus a tool
+        # row whose content IS the recalled block). Tool-role content is
+        # definitionally non-command — it cannot be misread as a live
+        # instruction. false = legacy behavior: recall is appended to the
+        # API copy of the current user message byte-for-byte.
+        "inject_as_tool_result": True,
         # External memory provider plugin (empty = built-in only).
         # Set to a provider name to activate: "openviking", "mem0",
         # "hindsight", "holographic", "retaindb", "byterover".
