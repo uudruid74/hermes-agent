@@ -1012,6 +1012,29 @@ def pytest_configure(config):  # noqa: D401 — pytest hook
         config.option.timeout_method = "thread"
 
 
+# BANNED full-suite guard (Evan, 2026-12-03): never run the entire tests/
+# tree. It is ~22k tests, red with pre-existing failures, and takes >12 min
+# while hammering the machine. Targeted suites only. This is STRUCTURAL
+# enforcement of the standing rule: a full collection hard-exits before a
+# single test runs. Escape hatch for CI/debug: HERMES_ALLOW_FULL_SUITE=1.
+_FULL_SUITE_BAN_THRESHOLD = 10_000
+_FULL_SUITE_BAN_TEXT = (
+    "BANNED: full mega-suite (Evan 2026-12-03). Never run the whole tests/ "
+    "tree (~22k tests, >12 min, red baseline). Run TARGETED suites via "
+    "hermes-test-cow, e.g.: hermes-test-cow /home/ekl/.hermes/hermes-agent "
+    "<suite> -q. Set HERMES_ALLOW_FULL_SUITE=1 to override."
+)
+
+
+def _guard_full_suite(items) -> None:
+    if os.environ.get("HERMES_ALLOW_FULL_SUITE") == "1":
+        return
+    if len(items) < _FULL_SUITE_BAN_THRESHOLD:
+        return
+    sys.stderr.write("\n" + _FULL_SUITE_BAN_TEXT + "\n")
+    os._exit(17)
+
+
 def pytest_collection_modifyitems(config, items):  # noqa: D401 — pytest hook
     """Skip ``requires_wal`` tests when the linked SQLite can't use WAL.
 
@@ -1019,6 +1042,7 @@ def pytest_collection_modifyitems(config, items):  # noqa: D401 — pytest hook
     reason string names the actual linked version so the skip is diagnosable
     rather than mysterious.
     """
+    _guard_full_suite(items)
     if _wal_is_usable():
         return
 
