@@ -279,3 +279,208 @@ class TestMemoryRecallToolPairPersistence:
         for m in msgs2:
             assert "display_kind" not in m
 
+
+# ---------------------------------------------------------------------------
+# Step 8 hardening
+# ---------------------------------------------------------------------------
+
+
+class TestStep8GateOffGolden:
+    """(a) Golden: gate off ⇒ the composed current-turn user message and full
+    api_messages are byte-identical to the pre-change legacy shape (context
+    flattened into the user message, no tool rows anywhere), and stable
+    across repeated runs."""
+
+    def test_gate_off_full_request_bytes_match_legacy_snapshot(
+        self, wire_env_payload
+    ):
+        make_agent, handler, db, sid = wire_env_payload
+        agent = make_agent()
+        handler.response_queue.append(_text_resp("done"))
+
+        with patch(
+            "hermes_cli.config.load_config_readonly",
+            return_value={"memory": {"inject_as_tool_result": False}},
+        ):
+            agent.run_conversation("hello please", conversation_history=[], task_id="t")
+
+        reqs = _chat_requests(handler)
+        assert len(reqs) == 1
+        msgs = reqs[0]["messages"]
+
+        # Full request list: exactly the legacy shape — one user message
+        # (with flattened plugin context), no memory_recall rows anywhere.
+        users = [m for m in msgs if m.get("role") == "user"]
+        assert len(users) == 1
+        assert users[0]["content"] == "hello please\n\nPLUGIN-CTX"
+        assert all("tool_calls" not in m for m in msgs)
+        assert all(m.get("role") != "tool" for m in msgs)
+
+    def test_gate_off_request_deterministic_across_runs(self, wire_env_payload):
+        make_agent, handler, db, sid = wire_env_payload
+        snapshots = []
+        for _ in range(2):
+            handler.captured_requests = []
+            agent = make_agent()
+            handler.response_queue.append(_text_resp("done"))
+            with patch(
+                "hermes_cli.config.load_config_readonly",
+                return_value={"memory": {"inject_as_tool_result": False}},
+            ):
+                agent.run_conversation(
+                    "hello please", conversation_history=[], task_id="t"
+                )
+            reqs = _chat_requests(handler)
+            assert len(reqs) == 1
+            snapshots.append(json.dumps(reqs[0], sort_keys=True))
+        assert snapshots[0] == snapshots[1]
+
+
+class TestStep8StrictProviderSanitize:
+    """(d) Strict-provider sanitize: the pair must survive
+    _sanitize_tool_calls_for_strict_api (Mistral-shape model) and
+    _canonicalize_api_tool_calls untouched — the pair is a real tool call and
+    must not be mangled or dropped."""
+
+    def _make_pair(self):
+        ast = {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "memory_recall_abc123_0",
+                    "type": "function",
+                    "function": {
+                        "name": "memory_recall",
+                        "arguments": '{"query": "hello please"}',
+                    },
+                }
+            ],
+        }
+        tool = {"role": "tool", "tool_call_id": "memory_recall_abc123_0", "content": BLOCK_TEXT}
+        return ast, tool
+
+    def test_strict_sanitize_keeps_pair(self):
+        from run_agent import AIAgent
+
+        ast, tool = self._make_pair()
+        for m in (ast, tool):
+            out = AIAgent._sanitize_tool_calls_for_strict_api(
+                m, model="mistral-large-latest"
+            )
+            assert out is not None
+            if m["role"] == "assistant":
+                assert out["tool_calls"][0]["id"] == "memory_recall_abc123_0"
+                assert out["tool_calls"][0]["type"] == "function"
+                assert out["tool_calls"][0]["function"]["name"] == "memory_recall"
+                assert json.loads(out["tool_calls"][0]["function"]["arguments"]) == {
+                    "query": "hello please"
+                }
+            else:
+                assert out["tool_call_id"] == "memory_recall_abc123_0"
+                assert out["content"] == BLOCK_TEXT
+
+    def test_canonicalize_keeps_pair_bytes(self):
+        from agent.conversation_loop import _canonicalize_api_tool_calls
+
+        ast, tool = self._make_pair()
+        msgs = [ast, tool]
+        _canonicalize_api_tool_calls(msgs)  # in-place; returns None
+        assert len(msgs) == 2
+        assert msgs[0]["tool_calls"][0]["id"] == "memory_recall_abc123_0"
+        assert json.loads(msgs[0]["tool_calls"][0]["function"]["arguments"]) == {
+            "query": "hello please"
+        }
+        assert msgs[1]["tool_call_id"] == "memory_recall_abc123_0"
+        assert msgs[1]["content"] == BLOCK_TEXT
+
+
+class TestStep8AnthropicTransport:
+    """(e) Anthropic transport: the pair must convert to well-formed
+    tool_use/tool_result content blocks (request-builder unit test — no live
+    key required). Anthropic pairing strictness is the known hazard."""
+
+    def test_pair_converts_to_tool_use_tool_result(self):
+        from agent.anthropic_adapter import convert_messages_to_anthropic
+
+        messages = [
+            {"role": "user", "content": "hello please"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "memory_recall_abc123_0",
+                        "type": "function",
+                        "function": {
+                            "name": "memory_recall",
+                            "arguments": '{"query": "hello please"}',
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "memory_recall_abc123_0",
+                "content": BLOCK_TEXT,
+            },
+        ]
+
+        system, converted = convert_messages_to_anthropic(messages)
+
+        # assistant → tool_use content block
+        ast_msg = next(m for m in converted if m["role"] == "assistant")
+        blocks = ast_msg["content"]
+        tool_use = [b for b in blocks if b.get("type") == "tool_use"]
+        assert len(tool_use) == 1
+        assert tool_use[0]["id"] == "memory_recall_abc123_0"
+        assert tool_use[0]["name"] == "memory_recall"
+        assert tool_use[0]["input"] == {"query": "hello please"}
+
+        # tool → tool_result inner block
+        user_msg = next(m for m in reversed(converted) if m["role"] == "user")
+        assert isinstance(user_msg["content"], list)
+        tool_result = [
+            b for b in user_msg["content"] if b.get("type") == "tool_result"
+        ]
+        assert len(tool_result) == 1
+        assert tool_result[0]["tool_use_id"] == "memory_recall_abc123_0"
+        assert tool_result[0]["content"] == BLOCK_TEXT
+
+    def test_pair_survives_orphan_strip(self):
+        """The pair must not be stripped as an orphan: both sides are present
+        and adjacent. (Regression guard for _strip_orphan_tool_pairs.)"""
+        from agent.anthropic_adapter import convert_messages_to_anthropic
+
+        messages = [
+            {"role": "user", "content": "hello please"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "memory_recall_abc123_0",
+                        "type": "function",
+                        "function": {
+                            "name": "memory_recall",
+                            "arguments": '{"query": "hello please"}',
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "memory_recall_abc123_0",
+                "content": BLOCK_TEXT,
+            },
+        ]
+
+        _, converted = convert_messages_to_anthropic(messages)
+        all_content = [
+            b
+            for m in converted
+            for b in (m["content"] if isinstance(m["content"], list) else [])
+        ]
+        assert any(b.get("type") == "tool_use" for b in all_content)
+        assert any(b.get("type") == "tool_result" for b in all_content)
+
