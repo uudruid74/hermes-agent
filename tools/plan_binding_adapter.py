@@ -94,6 +94,72 @@ def store_dispatch_origin_routing(
         )
 
 
+def resolve_creation_board(
+    explicit_project,
+    *,
+    profile: str,
+    session_id: Optional[str],
+    logger=None,
+) -> str:
+    """Resolve the board slug for a session-context task creation.
+
+    Precedence (Wintermute scope addition, t_c5ff6025 comment 3245, Evan
+    2026-12-03: \"The default board comes from the topic\"): an explicit
+    non-default caller project wins; otherwise the creating topic's reversed
+    ``board_topic:<slug>`` mapping decides; ``default`` applies only when
+    there is no topic and no explicit project. Passing ``project="default"``
+    is the nowhere case — it does NOT override the topic mapping.
+
+    A topic that maps to NO board is logged visibly (never silently defaulted)
+    and falls back to ``default`` — the caller surfaces it in its summary.
+    """
+    explicit = (explicit_project or "").strip()
+    if explicit and explicit != "default":
+        return explicit
+    topic_coords = _session_topic_coords(profile, session_id)
+    if not topic_coords:
+        return "default"
+    from hermes_cli.projects_db import connect_closing, resolve_board_for_topic
+
+    try:
+        with connect_closing() as pconn:
+            slug = resolve_board_for_topic(pconn, topic_coords)
+    except Exception as exc:  # a failed lookup must not fail creation
+        _log = logger or logging.getLogger("plan")
+        _log.warning(
+            "topic→board reverse lookup failed for %s: %s", topic_coords, exc
+        )
+        return "default"
+    if slug:
+        return slug
+    _log = logger or logging.getLogger("plan")
+    _log.warning(
+        "session topic %s maps to NO board — using default (t_6cbb8e8d)",
+        topic_coords,
+    )
+    return "default"
+
+
+def _session_topic_coords(profile: str, session_id: Optional[str]) -> Optional[str]:
+    """Return ``platform:chat[:thread]`` for a shared-chat session, else None.
+
+    Strips the leading ``profile:`` segment from tell's wake target
+    (``profile:platform:chat[:thread]``) so the remainder matches the
+    ``board_topic:<slug>`` value shape (e.g. ``telegram:-1004406953125:6``).
+    """
+    if not (profile or "").strip() or session_id is None or not session_id.strip():
+        return None
+    from tools.tell_tool import _origin_topic_wake_target
+
+    target = _origin_topic_wake_target(profile, session_id)
+    if not target:
+        return None
+    parts = target.split(":")
+    if len(parts) < 3:
+        return None
+    return ":".join(parts[1:])
+
+
 def render_approval_prompt(task_id: str, title: str, goal: str, steps) -> str:
     """The compact human-facing approval prompt: title + goal + step TITLES.
 
@@ -267,6 +333,17 @@ def _insert_request(
         ).fetchone()
         if parent_row is not None and (parent_row["board"] or "").strip():
             resolved_board = str(parent_row["board"]).strip()
+    # Topic→board reverse resolution (Wintermute scope addition,
+    # t_c5ff6025 comment 3245, Evan 2026-12-03: "The default board comes
+    # from the topic"). When no explicit non-default board was given and no
+    # parent supplied a real board, the creating topic's
+    # `board_topic:<slug>` mapping decides; `default` remains the nowhere case.
+    if resolved_board == "default":
+        resolved_board = resolve_creation_board(
+            board,
+            profile=legacy._get_agent_name(agent),
+            session_id=getattr(agent, "session_id", None),
+        )
     # Resolve plan roles at creation per §(k) — persisted once, never
     # recomputed afterwards (the assignee is known even while the plan waits
     # at the approval gate).

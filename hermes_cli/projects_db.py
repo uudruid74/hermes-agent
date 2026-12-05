@@ -785,6 +785,30 @@ def get_board_topic(conn: sqlite3.Connection, board: str) -> Optional[str]:
     return str(row["value"] or "") if isinstance(row, sqlite3.Row) else str(row[0] or "")
 
 
+def resolve_board_for_topic(conn: sqlite3.Connection, topic: str) -> Optional[str]:
+    """Reverse-lookup the board whose ``board_topic:<slug>`` value equals topic.
+
+    Returns ``None`` when no board maps to that topic — including the default
+    board's empty-string entry (``board_topic:default`` is ``''`` precisely
+    because the default board is the nowhere case, Wintermute scope addition
+    t_c5ff6025 comment 3245). ``topic`` is the chat coordinates string as
+    stored in the map, e.g. ``telegram:-1004406953125:6``.
+    """
+    topic = (topic or "").strip()
+    if not topic:
+        return None
+    rows = conn.execute(
+        "SELECT key, value FROM project_meta WHERE key LIKE ?",
+        (_BOARD_TOPIC_PREFIX + "%",),
+    ).fetchall()
+    for row in rows:
+        key = str(row["key"])
+        value = str(row["value"] or "")
+        if value == topic:
+            return key[len(_BOARD_TOPIC_PREFIX):]
+    return None
+
+
 def resolve_board_wake_route(conn: sqlite3.Connection, board: str) -> WakeRoute:
     """Compose a board's wake-routing decision.
 

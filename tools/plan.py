@@ -421,7 +421,16 @@ def _cmd_dispatch(agent, title: str, goal: str, project: str, assignee: str,
 
     try:
         with kdb as conn:
-            board_slug = _resolve_board(project)
+            # Topic→board reverse resolution (Wintermute scope addition,
+            # t_c5ff6025 comment 3245): an explicit non-default project wins;
+            # otherwise the creating topic's `board_topic:<slug>` mapping
+            # decides, and `default` applies only when there is no topic and
+            # no explicit project.
+            board_slug = resolve_creation_board(
+                project,
+                profile=agent_name,
+                session_id=session_id,
+            )
             from hermes_cli.kanban_db import resolve_dispatch_roles
             resolved_creator, resolved_reviewer = resolve_dispatch_roles(
                 conn,
@@ -485,7 +494,7 @@ def _cmd_dispatch(agent, title: str, goal: str, project: str, assignee: str,
     # loops by design) — t_084728ad sat in ready 1.4h (2026-11-02).
     from hermes_cli.kanban import kick_dispatch
 
-    kick_dispatch(board=_resolve_board(project))
+    kick_dispatch(board=board_slug)
 
     project_display = "**Random**" if project.lower() == "default" else project
     return f"Task {task_id} dispatched to {assignee} on {project_display}: {title}"
@@ -1417,6 +1426,7 @@ from tools.plan_binding_adapter import (
     cmd_repeat as _cmd_repeat,
     cmd_review as _cmd_review,
     cmd_test_complete as _cmd_test_complete,
+    resolve_creation_board,
 )
 
 # Preserve the historical private name for callers/tests while live dispatch
