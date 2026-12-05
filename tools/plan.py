@@ -458,16 +458,18 @@ def _cmd_dispatch(agent, title: str, goal: str, project: str, assignee: str,
 
     # Stamp the originating durable session so completion notifications return
     # to the dispatcher rather than whichever gateway environment a worker
-    # inherits later.
+    # inherits later. Anchor to the creating chat/topic when the session
+    # resolves to a shared chat or thread (same resolver tell uses, Evan
+    # 2026-12-01); private-DM / cron / CLI keep the session-pointer origin.
     try:
         if session_id:
             profile = (os.environ.get("USERNAME") or "").strip()
             with kdb as conn:
-                from hermes_cli.kanban_db import store_origin_routing
-                store_origin_routing(
+                from tools.plan_binding_adapter import store_dispatch_origin_routing
+                store_dispatch_origin_routing(
                     conn, task_id,
-                    platform="session", chat_id=session_id,
                     profile=profile,
+                    session_id=session_id,
                     overwrite=True,
                 )
     except (OSError, ValueError, sqlite3.Error) as exc:

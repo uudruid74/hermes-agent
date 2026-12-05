@@ -41,6 +41,59 @@ def _actor(agent):
     )
 
 
+def store_dispatch_origin_routing(
+    conn,
+    task_id: str,
+    *,
+    profile: str,
+    session_id: str,
+    overwrite: bool = False,
+) -> None:
+    """Anchor a dispatched task's origin to the creating chat/topic.
+
+    Resolves the creating session through ``_origin_topic_wake_target``
+    (the same resolver tell uses, Evan 2026-12-01). When the session
+    resolves to a shared chat or topic thread, stamp those coordinates
+    (``platform``/``chat_id``/``thread_id``) so wakes anchor the worker
+    INTO that chat/topic. Private-DM / cron / CLI / chatless sessions keep
+    the documented session-pointer origin (``platform="session"``).
+
+    ``overwrite`` is passed through to ``store_origin_routing`` (used on
+    re-dispatch, where the current dispatcher's chat must win over a stale
+    original). Raises on failure — callers wrap this with their own
+    error-tolerance; a failed origin stamp must never fail the dispatch.
+    """
+    from hermes_cli.kanban_db import store_origin_routing
+    from tools.tell_tool import _origin_topic_wake_target
+
+    session_id = (session_id or "").strip()
+    if not session_id or not (profile or "").strip():
+        return
+    topic_target = _origin_topic_wake_target(profile, session_id)
+    if topic_target:
+        # wake target shape: profile:platform:chat[:thread]
+        _parts = topic_target.split(":")
+        store_origin_routing(
+            conn,
+            task_id,
+            platform=_parts[1],
+            chat_id=_parts[2],
+            thread_id=_parts[3] if len(_parts) > 3 else "",
+            profile=profile,
+            allow_non_session=True,
+            overwrite=overwrite,
+        )
+    else:
+        store_origin_routing(
+            conn,
+            task_id,
+            platform="session",
+            chat_id=session_id,
+            profile=profile,
+            overwrite=overwrite,
+        )
+
+
 def render_approval_prompt(task_id: str, title: str, goal: str, steps) -> str:
     """The compact human-facing approval prompt: title + goal + step TITLES.
 
@@ -280,37 +333,15 @@ def _insert_request(
     # Stamp the creator's durable session as origin routing.
     if task_assignee != legacy._get_agent_name(agent):
         try:
-            from hermes_cli.kanban_db import store_origin_routing
-            from tools.tell_tool import _origin_topic_wake_target
-
             creator_profile = legacy._get_agent_name(agent)
             creator_session = (getattr(agent, "session_id", None) or "").strip()
             if creator_session:
-                # Anchor to the creating chat/topic when the origin session
-                # resolves to a shared chat or topic thread (the same resolver
-                # tell uses, Evan 2026-12-01). Keep the session-pointer origin
-                # as the documented fallback for private-DM / cron / CLI.
-                topic_target = _origin_topic_wake_target(creator_profile, creator_session)
-                if topic_target:
-                    # wake target shape: profile:platform:chat[:thread]
-                    _parts = topic_target.split(":")
-                    store_origin_routing(
-                        conn,
-                        task_id,
-                        platform=_parts[1],
-                        chat_id=_parts[2],
-                        thread_id=_parts[3] if len(_parts) > 3 else "",
-                        profile=creator_profile,
-                        allow_non_session=True,
-                    )
-                else:
-                    store_origin_routing(
-                        conn,
-                        task_id,
-                        platform="session",
-                        chat_id=creator_session,
-                        profile=creator_profile,
-                    )
+                store_dispatch_origin_routing(
+                    conn,
+                    task_id,
+                    profile=creator_profile,
+                    session_id=creator_session,
+                )
         except (sqlite3.Error, ValueError, OSError, ImportError) as exc:
             # The durable created_by column is now the primary dispatcher
             # source, so this comment is a fallback only.  Still, a silent
