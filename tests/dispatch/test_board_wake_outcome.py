@@ -250,6 +250,106 @@ class TestWakeLaunchOutcome:
         assert payload["target"] == "test-worker"
         assert payload["delivery"] == "launched"
 
+    def test_session_origin_heals_to_shared_topic(self, board_env, monkeypatch):
+        """A session-pointer origin (legacy row) must resolve to its real chat
+        binding and wake anchored there — same target shape as coordinates
+        (t_6cbb8e8d Fix C)."""
+        from hermes_cli import kanban_db as kb
+
+        conn = board_env
+        monkeypatch.setattr(
+            kb, "get_origin_routing",
+            lambda _conn, _tid: {
+                "platform": "session",
+                "chat_id": "20261204_073248_25b9b660",
+                "profile": "gopher",
+            },
+        )
+        monkeypatch.setattr(
+            "hermes_cli.kanban._resolve_session_chat",
+            lambda profile, session_id: (
+                "telegram", "-1004406953125", "group", "6",
+            ),
+        )
+        dispatch = kb._make_wake_dispatch(
+            conn, lambda _conn, _board: _fake_route(None)
+        )
+        calls = _capture_launch(monkeypatch, launch=types.SimpleNamespace(pid=9))
+
+        dispatch(_make_task("t_heal", "zephyr", "dm-board"), "/tmp/wsx")
+
+        assert len(calls) == 1
+        payload = json.loads(_wake_events(conn, "t_heal")[0][0])
+        assert payload["target"] == "zephyr:telegram:-1004406953125:6", (
+            "session origin healed to the shared topic target"
+        )
+
+    def test_session_origin_private_dm_falls_through_to_board_route(
+        self, board_env, monkeypatch
+    ):
+        """A session that resolves to a private DM must NOT wake there — the
+        board route decides (ruling #4 stays intact)."""
+        from hermes_cli import kanban_db as kb
+
+        conn = board_env
+        monkeypatch.setattr(
+            kb, "get_origin_routing",
+            lambda _conn, _tid: {
+                "platform": "session",
+                "chat_id": "20261204_073248_25b9b660",
+                "profile": "gopher",
+            },
+        )
+        monkeypatch.setattr(
+            "hermes_cli.kanban._resolve_session_chat",
+            lambda profile, session_id: (
+                "telegram", "8900123006", "private", "",
+            ),
+        )
+        # Board route has a topic → wake goes there, not to the DM.
+        dispatch = kb._make_wake_dispatch(
+            conn, lambda _conn, _board: _fake_route("telegram:-100123:42")
+        )
+        calls = _capture_launch(monkeypatch, launch=types.SimpleNamespace(pid=10))
+
+        dispatch(_make_task("t_private", "test-worker", "topic-board"), "/tmp/wsx")
+
+        assert len(calls) == 1
+        payload = json.loads(_wake_events(conn, "t_private")[0][0])
+        assert payload["target"] == "test-worker:telegram:-100123:42"
+
+    def test_session_origin_unresolvable_falls_through_to_board_route(
+        self, board_env, monkeypatch
+    ):
+        """A session whose chat binding cannot be resolved must fall through to
+        the board route unchanged — never a fabricated chat."""
+        from hermes_cli import kanban_db as kb
+
+        conn = board_env
+        monkeypatch.setattr(
+            kb, "get_origin_routing",
+            lambda _conn, _tid: {
+                "platform": "session",
+                "chat_id": "20261204_073248_25b9b660",
+                "profile": "gopher",
+            },
+        )
+        monkeypatch.setattr(
+            "hermes_cli.kanban._resolve_session_chat",
+            lambda profile, session_id: None,
+        )
+        dispatch = kb._make_wake_dispatch(
+            conn, lambda _conn, _board: _fake_route(None)
+        )
+        calls = _capture_launch(monkeypatch, launch=types.SimpleNamespace(pid=11))
+
+        dispatch(_make_task("t_unresolvable", "test-worker", "dm-board"), "/tmp/wsx")
+
+        assert len(calls) == 1
+        argv = calls[0]
+        i = argv.index("-t")
+        assert argv[i + 1] == "test-worker", "board route DM fallback = bare assignee"
+
 
 # ---------------------------------------------------------------------------
 # L1 outcome truth — full dispatcher tick (claim + wake + requeue-on-drop)

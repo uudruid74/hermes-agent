@@ -11338,6 +11338,32 @@ def _make_wake_dispatch(
             if origin_thread:
                 target = f"{target}:{origin_thread}"
             return _launch_wake(target)
+        # Session-pointer origins (platform="session") are legacy rows stamped
+        # before topic-anchored origin stamps existed (t_6cbb8e8d). They
+        # carry the creating session id, not chat coordinates — heal them by
+        # resolving the session to its real chat binding with the SAME
+        # resolver the notification path uses (_deliver_kanban_notification →
+        # _resolve_session_chat). A shared chat/topic wakes anchored there,
+        # exactly like the coordinate branch; a private DM, chatless session,
+        # or unresolvable row falls through to the board route unchanged
+        # (ruling #4 stays intact). This is what makes the wake path and the
+        # notify path agree — their divergence is why this bug family
+        # survived t_c5ff6025.
+        if origin_platform == "session" and origin_chat and origin.get("profile"):
+            from hermes_cli.kanban import _resolve_session_chat
+            resolved = _resolve_session_chat(origin.get("profile"), origin_chat)
+            if resolved is not None:
+                s_platform, s_chat, s_chat_type, s_thread = resolved
+                s_platform = str(s_platform or "").strip().lower()
+                s_chat = str(s_chat or "").strip()
+                s_thread = str(s_thread or "").strip()
+                s_chat_type = str(s_chat_type or "").strip().lower()
+                shared = s_chat_type in ("group", "supergroup", "channel")
+                if shared or s_thread:
+                    target = f"{task.assignee}:{s_platform}:{s_chat}"
+                    if s_thread:
+                        target = f"{target}:{s_thread}"
+                    return _launch_wake(target)
         # Stale/empty coordinate fields: an origin marker that intends
         # coordinates but cannot supply them (get_origin_routing tolerates
         # only complete payloads, so a malformed/stale marker reads back as
