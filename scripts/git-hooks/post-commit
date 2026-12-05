@@ -31,8 +31,13 @@ if command -v code-review-graph >/dev/null 2>&1; then
     built="$(code-review-graph status --repo "$repo" 2>/dev/null | sed -n 's/.*Built at commit: //p')"
     head="$(git -C "$repo" rev-parse --short=12 HEAD 2>/dev/null)"
     if [ "$built" != "$head" ]; then
-        # update no-oped or came up short — full rebuild to land at HEAD.
-        code-review-graph build --repo "$repo" >/dev/null 2>&1
+        # update no-oped or came up short. A full `build` on this repo is a
+        # multi-minute synchronous rebuild (graph.db is ~1 GB), which made
+        # `git commit` look HUNG (2026-12-03, Evan). Never block the commit.
+        # Log a warning so the graph can be rebuilt out-of-band; `update` on
+        # the next commit (or a manual build) catches it up.
+        echo "post-commit: code-review-graph graph not at HEAD ($built vs $head); " \
+             "skipping synchronous rebuild to avoid blocking the commit." >&2
     fi
     # 3. Print a risk summary for the reviewer.
     code-review-graph detect-changes --brief >/dev/null 2>&1
