@@ -32,6 +32,7 @@ import base64
 import contextlib
 import asyncio
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
@@ -770,6 +771,199 @@ def _resize_image_for_vision(image_path: Path, mime_type: Optional[str] = None,
 
 
 # ---------------------------------------------------------------------------
+# crop= / shrink default (Evan, 2026-12-05)
+#
+# vision_analyze gains a `crop` parameter:
+#   - 'shrink' (default): fit the whole image within 800×800 preserving aspect
+#     ratio, and WARN the model about the size reduction. The call completes —
+#     no refusal, no imageless retry.
+#   - a compass direction (NW, WNW, W, WSW, SW · NE, ENE, E, ESE, SE · N,
+#     Center, S): crop an 800×800 region centered on that point at FULL
+#     resolution (never downscale a detail read). Supports screens up to
+#     2400×4000 (5 rows × 3 columns of 800px).
+# ---------------------------------------------------------------------------
+_VISION_CROP_DEFAULT = "shrink"
+_VISION_CROP_DIRECTIONS = frozenset({
+    "NW", "N", "NE", "E", "SE", "S", "SW", "W", "Center",
+    "WNW", "WSW", "ESE", "ENE",
+})
+_VISION_CROP_SIZE = 800
+
+# Horizontal anchor per compass column (left → middle → right).
+_CROP_COL_ANCHOR = {
+    "NW": 0, "WNW": 0, "W": 0, "WSW": 0, "SW": 0,
+    "N": 1, "Center": 1, "S": 1,
+    "NE": 2, "ENE": 2, "E": 2, "ESE": 2, "SE": 2,
+}
+# Vertical anchor per compass row (top → bottom).
+_CROP_ROW_ANCHOR = {
+    "NW": 0, "N": 0, "NE": 0,
+    "WNW": 1, "ENE": 1,
+    "W": 2, "Center": 2, "E": 2,
+    "WSW": 3, "ESE": 3,
+    "SW": 4, "S": 4, "SE": 4,
+}
+
+
+def _crop_box_for_direction(
+    direction: str, width: int, height: int,
+) -> tuple[int, int, int, int]:
+    """Return the (left, top, right, bottom) 800×800 box for a compass point.
+
+    Edge rows/columns are anchored one half-crop from the image border (top row
+    covers [0, 800], bottom row covers [H-800, H], left column [0, 800], right
+    column [W-800, W]); intermediate rows/columns interpolate evenly between
+    them. On a 2400×4000 screen this yields exactly Evan's 5×3 grid of 800px
+    cells. For axes smaller than 800px the box clamps to the available edge
+    region instead of going out of bounds.
+    """
+    col = _CROP_COL_ANCHOR[direction]
+    row = _CROP_ROW_ANCHOR[direction]
+    half = _VISION_CROP_SIZE // 2
+    if width >= _VISION_CROP_SIZE:
+        cx = half + col * (width - _VISION_CROP_SIZE) / 2
+    else:
+        cx = width / 2
+    if height >= _VISION_CROP_SIZE:
+        cy = half + row * (height - _VISION_CROP_SIZE) / 4
+    else:
+        cy = height / 2
+    left = max(0, round(cx - half))
+    top = max(0, round(cy - half))
+    right = min(width, round(cx + half))
+    bottom = min(height, round(cy + half))
+    return left, top, right, bottom
+
+
+def _save_image_region(
+    image_path: Path,
+    mime_type: Optional[str],
+    box: tuple[int, int, int, int],
+    resize_to: Optional[tuple[int, int]] = None,
+) -> Path:
+    """Crop a region (optionally resizing it) into a fresh temp image file.
+
+    The output lands in the same ``temp_vision_images`` dir as the other
+    per-analysis temps so the caller's cleanup/prune paths cover it. Format
+    follows the source (PNG stays PNG, everything else becomes JPEG) to avoid
+    re-introducing an unsupported media type.
+    """
+    from PIL import Image
+    out_dir = get_hermes_dir("cache/vision", "temp_vision_images")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    mime = mime_type or _determine_mime_type(image_path)
+    pil_format = "PNG" if mime == "image/png" else "JPEG"
+    suffix = ".png" if pil_format == "PNG" else ".jpg"
+    out_path = out_dir / f"crop_{uuid.uuid4().hex}{suffix}"
+    with Image.open(image_path) as img:
+        region = img.crop(box)
+        if resize_to is not None:
+            region = region.resize(resize_to, Image.LANCZOS)
+        if pil_format == "JPEG" and region.mode in {"RGBA", "P"}:
+            region = region.convert("RGB")
+        region.save(out_path, format=pil_format, quality=85)
+    return out_path
+
+
+def _apply_vision_crop_shrink(
+    image_path: Path,
+    mime_type: Optional[str],
+    crop: str,
+) -> tuple[Path, Optional[str]]:
+    """Apply the ``crop=`` policy. Returns ``(processed_path, warning)``.
+
+    ``processed_path`` may equal ``image_path`` when no transform was needed.
+    ``warning`` is non-None only in the default ``shrink`` mode when the image
+    actually had to be scaled down — the model must know detail was lost and
+    that a compass crop would give it full-res detail. ``ValueError`` for an
+    unknown direction or a missing Pillow.
+    """
+    if crop is None or crop == "":
+        crop = _VISION_CROP_DEFAULT
+    if crop != _VISION_CROP_DEFAULT and crop not in _VISION_CROP_DIRECTIONS:
+        raise ValueError(
+            f"Unknown crop={crop!r}. Expected 'shrink' or one of: "
+            + ", ".join(sorted(_VISION_CROP_DIRECTIONS))
+        )
+
+    try:
+        from PIL import Image
+        with Image.open(image_path) as img:
+            width, height = img.size
+    except ImportError as exc:
+        raise ValueError(
+            "Pillow is required for crop=/shrink image processing "
+            "(`pip install Pillow`)."
+        ) from exc
+    except OSError:
+        # Unidentifiable/truncated image: we cannot safely crop or shrink it.
+        # Leave it untouched and let the caller's byte/dimension checks and
+        # the API-side size recovery handle it (legacy behavior).
+        return image_path, None
+
+    if crop == _VISION_CROP_DEFAULT:
+        max_dim = max(width, height)
+        if max_dim <= _VISION_CROP_SIZE:
+            return image_path, None
+        scale = _VISION_CROP_SIZE / max_dim
+        new_w = max(1, round(width * scale))
+        new_h = max(1, round(height * scale))
+        out_path = _save_image_region(
+            image_path, mime_type, (0, 0, width, height), (new_w, new_h),
+        )
+        pct = int((1 - scale) * 100)
+        return out_path, (
+            f"Image shrunk by ~{pct}% of original size ({width}×{height} → "
+            f"{new_w}×{new_h}) to fit 800×800. Use crop=<direction> to inspect "
+            f"an 800×800 region at full resolution."
+        )
+
+    box = _crop_box_for_direction(crop, width, height)
+    bw = box[2] - box[0]
+    bh = box[3] - box[1]
+    if bw >= width and bh >= height:
+        # Image already fits inside the 800×800 box — nothing to crop.
+        return image_path, None
+    return _save_image_region(image_path, mime_type, box), None
+
+
+def _prune_stale_vision_temp_files(
+    current_path: Optional[Path] = None,
+    max_age_seconds: int = 1800,
+) -> int:
+    """Remove stale temp image files, never the one currently in use.
+
+    Interrupted/crashed vision calls leave stray files under
+    ``cache/vision/temp_vision_images``. Prune anything older than
+    ``max_age_seconds`` but never ``current_path`` (the image being analyzed
+    right now) and never freshly written siblings (a concurrent call's active
+    temp). Best-effort: failures are logged, not raised.
+    """
+    try:
+        temp_dir = get_hermes_dir("cache/vision", "temp_vision_images")
+        if not temp_dir.exists():
+            return 0
+    except Exception:
+        return 0
+    cutoff = time.time() - max_age_seconds
+    removed = 0
+    for entry in temp_dir.iterdir():
+        try:
+            if not entry.is_file():
+                continue
+            if current_path is not None and entry == current_path:
+                continue
+            if entry.stat().st_mtime < cutoff:
+                entry.unlink()
+                removed += 1
+        except Exception:
+            continue
+    if removed:
+        logger.info("Pruned %d stale vision temp file(s)", removed)
+    return removed
+
+
+# ---------------------------------------------------------------------------
 # Native fast path: short-circuit the auxiliary LLM when the active main model
 # supports native vision. Instead of asking a separate LLM to describe the
 # image and returning text, we load the image, base64-encode it, and return a
@@ -888,6 +1082,7 @@ def _build_native_vision_tool_result(
     question: str,
     image_data_url: str,
     image_size_bytes: int,
+    warning: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build the multimodal tool-result envelope returned by the fast path.
 
@@ -916,12 +1111,16 @@ def _build_native_vision_tool_result(
     )
     if isinstance(question, str) and question.strip():
         text_part += f"\n\nQuestion: {question.strip()}"
+    if isinstance(warning, str) and warning.strip():
+        text_part += f"\n\nNote: {warning.strip()}"
 
     summary = (
         f"Image attached natively for the main model "
         f"({image_size_bytes / 1024:.1f} KB). "
         "Answer using built-in vision."
     )
+    if isinstance(warning, str) and warning.strip():
+        summary += f" Note: {warning.strip()}"
 
     return {
         "_multimodal": True,
@@ -957,6 +1156,7 @@ async def _vision_analyze_native(
     image_url: str,
     question: str,
     task_id: Optional[str] = None,
+    crop: str = _VISION_CROP_DEFAULT,
 ) -> Any:
     """Fast path for vision-capable main models.
 
@@ -964,6 +1164,11 @@ async def _vision_analyze_native(
     path) via the unified resolver, base64-encodes it, and returns a multimodal
     tool-result envelope. The agent loop unwraps it; provider adapters serialize
     it into the right tool-result-with-image shape for each backend.
+
+    ``crop`` follows the vision tool's crop=/shrink policy (see
+    :func:`_apply_vision_crop_shrink`): default ``shrink`` fits the whole image
+    within 800×800 and warns; a compass direction crops an 800×800 region at
+    full resolution.
 
     Returns:
         A ``_multimodal`` envelope dict on success.
@@ -1003,6 +1208,10 @@ async def _vision_analyze_native(
         await asyncio.to_thread(temp_image_path.write_bytes, resolved.data)
         should_cleanup = True
 
+        # Prune stale temp files from crashed/interrupted calls — never the
+        # one we just materialized (the "current" image).
+        await asyncio.to_thread(_prune_stale_vision_temp_files, temp_image_path)
+
         # Normalize unsupported formats (SVG, BMP, ...) to PNG BEFORE embedding.
         # Anthropic only accepts jpeg/png/gif/webp; an unsupported media_type
         # baked into immutable history wedges the session with a 400 on every
@@ -1025,6 +1234,24 @@ async def _vision_analyze_native(
             temp_image_path = normalized_path
             should_cleanup = True
             image_size_bytes = temp_image_path.stat().st_size
+
+        # Apply the crop=/shrink policy before encoding (default: shrink to fit
+        # 800×800 and warn; compass direction: 800×800 full-res crop).
+        try:
+            processed_path, crop_warning = await _run_encode_on_cpu_executor(
+                _apply_vision_crop_shrink,
+                temp_image_path, detected_mime_type, crop,
+            )
+        except ValueError as exc:
+            return tool_error(str(exc), success=False)
+        if processed_path != temp_image_path:
+            if should_cleanup and temp_image_path.exists():
+                try:
+                    temp_image_path.unlink()
+                except Exception:
+                    pass
+            temp_image_path = processed_path
+            should_cleanup = True
 
         image_data_url = await _run_encode_on_cpu_executor(
             _image_to_base64_data_url,
@@ -1069,6 +1296,7 @@ async def _vision_analyze_native(
             question=question,
             image_data_url=image_data_url,
             image_size_bytes=image_size_bytes,
+            warning=crop_warning,
         )
 
     except Exception as exc:
@@ -1089,6 +1317,7 @@ async def vision_analyze_tool(
     user_prompt: str,
     model: str = None,
     task_id: Optional[str] = None,
+    crop: str = _VISION_CROP_DEFAULT,
 ) -> str:
     """
     Analyze an image from a URL or local file path using vision AI.
@@ -1106,12 +1335,18 @@ async def vision_analyze_tool(
                          Accepts http://, https:// URLs or absolute/relative file paths.
         user_prompt (str): The pre-formatted prompt for the vision model
         model (str): The vision model to use (default: google/gemini-3-flash-preview)
+        crop (str): 'shrink' (default) fits the whole image within 800×800
+                    preserving aspect ratio and warns about the reduction; a
+                    compass direction (NW/N/NE/E/SE/S/SW/W/Center/WNW/WSW/
+                    ESE/ENE) crops an 800×800 region at full resolution.
     
     Returns:
         str: JSON string containing the analysis results with the following structure:
              {
                  "success": bool,
-                 "analysis": str (defaults to error message if None)
+                 "analysis": str (defaults to error message if None),
+                 "note": str (optional; present when the default shrink reduced
+                          the image — tells the model how much detail was lost)
              }
     
     Raises:
@@ -1173,6 +1408,10 @@ async def vision_analyze_tool(
         await asyncio.to_thread(temp_image_path.write_bytes, resolved.data)
         should_cleanup = True
 
+        # Prune stale temp files from crashed/interrupted calls — never the
+        # one we just materialized (the "current" image).
+        await asyncio.to_thread(_prune_stale_vision_temp_files, temp_image_path)
+
         # Get image file size for logging
         image_size_bytes = len(resolved.data)
         image_size_kb = image_size_bytes / 1024
@@ -1192,6 +1431,26 @@ async def vision_analyze_tool(
                 except Exception:
                     pass
             temp_image_path = normalized_path
+            should_cleanup = True
+
+        # Apply the crop=/shrink policy before encoding (default: shrink to fit
+        # 800×800 and warn; compass direction: 800×800 full-res crop). The
+        # provider must never see an oversized image in the first place — that
+        # is what makes the image_too_large retry path a non-event here.
+        try:
+            processed_path, crop_warning = await _run_encode_on_cpu_executor(
+                _apply_vision_crop_shrink,
+                temp_image_path, detected_mime_type, crop,
+            )
+        except ValueError as exc:
+            raise ValueError(str(exc))
+        if processed_path != temp_image_path:
+            if should_cleanup and temp_image_path.exists():
+                try:
+                    temp_image_path.unlink()
+                except Exception:
+                    pass
+            temp_image_path = processed_path
             should_cleanup = True
 
         # Convert image to base64 — send at full resolution first.
@@ -1311,6 +1570,8 @@ async def vision_analyze_tool(
             "success": True,
             "analysis": analysis or "There was a problem with the request and the image could not be analyzed."
         }
+        if crop_warning:
+            result["note"] = crop_warning
         
         debug_call_data["success"] = True
         debug_call_data["analysis_length"] = analysis_length
@@ -1488,6 +1749,25 @@ VISION_ANALYZE_SCHEMA = {
             "question": {
                 "type": "string",
                 "description": "Your specific question or request about the image. Optional context the model uses on the next turn after seeing the image."
+            },
+            "crop": {
+                "type": "string",
+                "enum": [
+                    "shrink", "NW", "N", "NE", "E", "SE", "S", "SW", "W",
+                    "Center", "WNW", "WSW", "ESE", "ENE",
+                ],
+                "default": "shrink",
+                "description": (
+                    "How to fit the image before analysis. 'shrink' (default): "
+                    "fit the whole image within 800×800 preserving aspect ratio; "
+                    "if the image had to be shrunk, the result notes the "
+                    "reduction so you know detail was lost. A compass direction "
+                    "(NW, WNW, W, WSW, SW · NE, ENE, E, ESE, SE · N, Center, S) "
+                    "crops an 800×800 region at full resolution centered on "
+                    "that point — use for large screens (up to ~2400×4000) "
+                    "when you need detail from a specific area (e.g. title at "
+                    "top → NW)."
+                ),
             }
         },
         "required": ["image_url", "question"]
@@ -1498,7 +1778,15 @@ VISION_ANALYZE_SCHEMA = {
 async def _handle_vision_analyze(args: Dict[str, Any], **kw: Any) -> str:
     image_url = args.get("image_url", "")
     question = args.get("question", "")
+    crop = args.get("crop") or _VISION_CROP_DEFAULT
     task_id = kw.get("task_id")
+
+    if crop != _VISION_CROP_DEFAULT and crop not in _VISION_CROP_DIRECTIONS:
+        return tool_error(
+            f"Unknown crop={crop!r}. Expected 'shrink' or one of: "
+            + ", ".join(sorted(_VISION_CROP_DIRECTIONS)),
+            success=False,
+        )
 
     # The fan-out cap lives inside the encode/resize step (offloaded to the
     # bounded _vision_cpu_executor), NOT around the whole analysis — so a
@@ -1513,7 +1801,9 @@ async def _handle_vision_analyze(args: Dict[str, Any], **kw: Any) -> str:
     # information loss, no extra latency.
     if _should_use_native_vision_fast_path():
         logger.info("vision_analyze: native fast path")
-        return await _vision_analyze_native(image_url, question, task_id=task_id)
+        return await _vision_analyze_native(
+            image_url, question, task_id=task_id, crop=crop,
+        )
 
     # Legacy path: aux LLM describes the image and we return its text.
     full_prompt = (
@@ -1532,7 +1822,9 @@ async def _handle_vision_analyze(args: Dict[str, Any], **kw: Any) -> str:
         pass
     if not model:
         model = os.getenv("AUXILIARY_VISION_MODEL", "").strip() or None
-    return await vision_analyze_tool(image_url, full_prompt, model, task_id=task_id)
+    return await vision_analyze_tool(
+        image_url, full_prompt, model, task_id=task_id, crop=crop,
+    )
 
 
 registry.register(
