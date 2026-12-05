@@ -785,7 +785,7 @@ def get_board_topic(conn: sqlite3.Connection, board: str) -> Optional[str]:
     return str(row["value"] or "") if isinstance(row, sqlite3.Row) else str(row[0] or "")
 
 
-def resolve_board_for_topic(conn: sqlite3.Connection, topic: str) -> Optional[str]:
+def resolve_board_for_topic(conn: sqlite3.Connection, topic: Optional[str]) -> Optional[str]:
     """Reverse-lookup the board whose ``board_topic:<slug>`` value equals topic.
 
     Returns ``None`` when no board maps to that topic — including the default

@@ -100,6 +100,48 @@ def test_set_board_topic_rejects_empty_board(pdb_conn):
 
 
 # ---------------------------------------------------------------------------
+# Phase 1b — topic→board reverse lookup (t_6cbb8e8d Fix B)
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_board_for_topic_reverse_lookup(pdb_conn):
+    """The reverse map returns the board whose board_topic:<slug> value
+    equals the topic coordinates (Wintermute scope addition,
+    t_c5ff6025 comment 3245)."""
+    from hermes_cli import projects_db as pdb
+
+    pdb.set_board_topic(pdb_conn, "eng", "telegram:-100123:42")
+    pdb.set_board_topic(pdb_conn, "ops", "telegram:-100456:7")
+    pdb.set_board_topic(pdb_conn, "default", "")
+
+    assert pdb.resolve_board_for_topic(pdb_conn, "telegram:-100123:42") == "eng"
+    assert pdb.resolve_board_for_topic(pdb_conn, "telegram:-100456:7") == "ops"
+
+
+def test_resolve_board_for_topic_default_never_resolves(pdb_conn):
+    """board_topic:default is '' — the default board is the nowhere case and
+    must NEVER come out of a reverse lookup (t_6cbb8e8d Fix B)."""
+    from hermes_cli import projects_db as pdb
+
+    pdb.set_board_topic(pdb_conn, "default", "")
+    pdb.set_board_topic(pdb_conn, "eng", "telegram:-100123:42")
+
+    # The empty-value default map never matches a non-empty topic.
+    assert pdb.resolve_board_for_topic(pdb_conn, "telegram:-100123:42") == "eng"
+    assert pdb.resolve_board_for_topic(pdb_conn, "") is None
+    # A topic that maps to no board returns None — never "default".
+    assert pdb.resolve_board_for_topic(pdb_conn, "telegram:-999999:1") is None
+
+
+def test_resolve_board_for_topic_empty_topic_returns_none(pdb_conn):
+    from hermes_cli import projects_db as pdb
+
+    pdb.set_board_topic(pdb_conn, "eng", "telegram:-100123:42")
+    assert pdb.resolve_board_for_topic(pdb_conn, None) is None
+    assert pdb.resolve_board_for_topic(pdb_conn, "   ") is None
+
+
+# ---------------------------------------------------------------------------
 # Phase 2 — worker identity / ownership gate
 # ---------------------------------------------------------------------------
 
