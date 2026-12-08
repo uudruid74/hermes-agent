@@ -3703,7 +3703,20 @@ class AIAgent:
         self._last_activity_ts = time.time()
         self._last_activity_desc = bound_activity_description(desc)
         self._last_activity_provenance = normalize_activity_provenance(provenance)
-        if os.environ.get("HERMES_KANBAN_TASK"):
+        # t_6750fa2f: the gate must cover wake-delivered workers too. They
+        # carry no ``HERMES_KANBAN_TASK`` env — only the session binding —
+        # so gating on env alone meant their claims never heartbeated and
+        # rotted into boot-time re-dispatches. The binding resolution is
+        # one-shot per process (no per-tick DB read).
+        try:
+            from tools.kanban_tools import _worker_scope_task_id
+
+            has_worker_scope = _worker_scope_task_id() is not None
+        except Exception:
+            # Import failure on niche surfaces: keep legacy env-only
+            # behaviour rather than break the agent loop.
+            has_worker_scope = bool(os.environ.get("HERMES_KANBAN_TASK"))
+        if has_worker_scope:
             try:
                 from tools.kanban_tools import (
                     heartbeat_current_worker_from_env,

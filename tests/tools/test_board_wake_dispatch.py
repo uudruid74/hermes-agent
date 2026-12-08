@@ -534,3 +534,167 @@ def test_heartbeat_bridge_falls_back_to_session_binding(
         "SELECT last_heartbeat_at FROM tasks WHERE id = ?", (tid,)
     ).fetchone()
     assert row[0] is not None, "binding-scoped heartbeat must touch the task"
+
+
+# ---------------------------------------------------------------------------
+# t_6750fa2f — wake claims rot when the runtime gate skips the binding
+# ---------------------------------------------------------------------------
+
+def test_runtime_gate_reaches_binding_scoped_workers(
+    wake_env, monkeypatch
+):
+    """The agent-loop activity gate (run_agent._touch_activity) must cover
+    wake-delivered workers, not just env-carrying ones (t_6750fa2f).
+
+    Bug: the gate tested ``HERMES_KANBAN_TASK`` before ever consulting the
+    session binding, so a live gateway-woken worker (no env) never wrote a
+    heartbeat; once its claim TTL and the wake pickup window passed,
+    ``release_stale_claims`` reclaimed it and the next gateway boot
+    re-dispatched it (observed on t_bc88fa69: ~27h rot, boot-time re-wake).
+    """
+    from hermes_cli import kanban_db as kb
+    from tools import kanban_tools as kt
+
+    conn, _, _ = wake_env
+    tid = kb.create_task(conn, title="rot-repro", assignee="test-worker")
+    run_id = _claim_and_wake_fire(conn, tid)
+    # The wake was picked up and worked long ago; the claim has expired and
+    # no heartbeat ever landed (the pre-fix behaviour for env-less workers).
+    conn.execute(
+        "UPDATE task_events SET created_at = ? WHERE task_id = ? AND kind = 'wake_fired'",
+        (int(time.time()) - 2 * 60 * 60, tid),
+    )
+    _expire_claim(conn, tid)
+
+    # Pre-fix: this exact state IS reclaimable — reclaim-on-death must stay.
+    kb.release_stale_claims(conn)
+    assert kb.get_task(conn, tid).status == "ready"
+
+    # Reset to running (re-claim) and simulate the FIXED runtime: the woken
+    # session is alive and ticking _touch_activity with no env, only the
+    # session binding. The gate now heartbeats, so the claim survives.
+    kb.reclaim_task(conn, tid, reason="retest", signal_fn=lambda *_: None)
+    kb.claim_task(conn, tid)
+    run_id2 = conn.execute(
+        "SELECT current_run_id FROM tasks WHERE id = ?", (tid,)
+    ).fetchone()[0]
+    assert int(run_id2) != int(run_id)
+    with kb.write_txn(conn):
+        kb._append_event(
+            conn, tid, "wake_fired", {"target": "x", "run_id": run_id2},
+            run_id=run_id2,
+        )
+    conn.execute(
+        "UPDATE task_events SET created_at = ? WHERE task_id = ? AND kind = 'wake_fired' AND run_id = ?",
+        (int(time.time()) - 2 * 60 * 60, tid, run_id2),
+    )
+    _expire_claim(conn, tid)
+
+    monkeypatch.setenv("HERMES_SESSION_ID", "sess-rot-1")
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    # Bind via the same resolution _session_bound_task_id reads: the default
+    # SessionDB under this test's HERMES_HOME (in production the woken worker
+    # process runs under the assignee profile, so default == profile state.db).
+    import hermes_state
+
+    state = hermes_state.SessionDB()
+    state.set_session_task_id("sess-rot-1", tid)
+    state.close()
+
+    # Reset the per-process caches so the gate resolves fresh.
+    monkeypatch.setattr(kt, "_bound_task_id_resolved", False)
+    monkeypatch.setattr(kt, "_bound_task_id_cache", None)
+    monkeypatch.setattr(kt, "_auto_heartbeat_last_attempt", 0.0)
+    monkeypatch.setattr(kt, "_comment_poll_last_attempt", 0.0)
+
+    # The gate-level check run_agent now performs must open for this worker.
+    assert kt._worker_scope_task_id() == tid
+
+    # And the full bridge fires: heartbeat lands on the task.
+    assert kt.heartbeat_current_worker_from_env() is True
+    row = conn.execute(
+        "SELECT last_heartbeat_at FROM tasks WHERE id = ?", (tid,)
+    ).fetchone()
+    assert row[0] is not None, "gate must heartbeat binding-scoped workers"
+
+    # Post-fix: the same expired claim is now held by a live (heartbeating)
+    # wake worker — the boot tick extends instead of reclaiming.
+    kb.release_stale_claims(conn)
+    assert kb.get_task(conn, tid).status == "running", (
+        "a heartbeating wake worker must never be reclaimed at boot"
+    )
+
+
+def test_runtime_gate_stays_closed_without_binding(wake_env, monkeypatch):
+    """No env and no binding -> the gate must NOT open (orchestrators)."""
+    from tools import kanban_tools as kt
+
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    monkeypatch.setattr(kt, "_bound_task_id_resolved", False)
+    monkeypatch.setattr(kt, "_bound_task_id_cache", None)
+
+    assert kt._worker_scope_task_id() is None
+    assert kt.heartbeat_current_worker_from_env() is False
+
+
+# ---------------------------------------------------------------------------
+# t_6750fa2f — the boot tick reconciles but never launches agents
+# ---------------------------------------------------------------------------
+
+def test_reconcile_only_tick_never_spawns_and_still_reclaims(
+    wake_env, monkeypatch
+):
+    """Gateway boot pass (kanban_startup_sync -> kick_dispatch) must reclaim
+    stale claims WITHOUT claiming/spawning ready tasks (Evan: a gateway
+    restart must not launch agents, t_6750fa2f / comment 3312)."""
+    from hermes_cli import kanban_db as kb
+
+    conn, _, _ = wake_env
+    spawned: list[str] = []
+
+    def recording_spawn(task, workspace, *, board=None):
+        spawned.append(task.id)
+        return None
+
+    # Two ready tasks + one stale wake claim on the same board.
+    ready_a = kb.create_task(conn, title="ready-a", assignee="test-worker")
+    ready_b = kb.create_task(conn, title="ready-b", assignee="test-worker")
+    rotting = kb.create_task(conn, title="rotting-wake", assignee="test-worker")
+    _claim_and_wake_fire(conn, rotting)
+    conn.execute(
+        "UPDATE task_events SET created_at = ? WHERE task_id = ? AND kind = 'wake_fired'",
+        (int(time.time()) - 2 * 60 * 60, rotting),
+    )
+    _expire_claim(conn, rotting)
+
+    result = kb.dispatch_once(
+        conn, spawn_fn=recording_spawn, reconcile_only=True,
+    )
+
+    # No agent was launched.
+    assert spawned == [], "reconcile-only boot tick must never spawn"
+    assert ready_a not in result.spawned and ready_b not in result.spawned
+
+    # The stale wake claim WAS reconciled back to ready (state is honest).
+    assert kb.get_task(conn, rotting).status == "ready"
+
+    # The ready tasks remain ready, unclaimed — waiting for an event tick.
+    assert kb.get_task(conn, ready_a).status == "ready"
+    assert kb.get_task(conn, ready_b).status == "ready"
+    assert conn.execute(
+        "SELECT claim_lock FROM tasks WHERE id = ?", (ready_a,)
+    ).fetchone()[0] is None
+
+    # And the normal (event-time) tick still spawns them — reconcile_only
+    # changed only the boot pass, not the dispatcher. Both tasks share one
+    # assignee, so the same-assignee single-flight backstop (Evan
+    # 2026-11-18) spawns exactly one per tick; the other follows on the
+    # next tick. The point here is: the normal tick DOES spawn, the boot
+    # tick did not.
+    before = len(spawned)
+    result2 = kb.dispatch_once(conn, spawn_fn=recording_spawn)
+    assert len(spawned) == before + 1, "event-time tick must spawn normally"
+    assert result2.skipped_same_assignee, (
+        "second same-assignee task deferred by the single-flight backstop"
+    )

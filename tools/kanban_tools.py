@@ -316,6 +316,39 @@ def _goal_judge_available() -> bool:
 _AUTO_HEARTBEAT_MIN_INTERVAL_SECONDS = 60.0
 _auto_heartbeat_last_attempt: float = 0.0
 
+# One-shot per-process resolution of the session-bound task id (t_6750fa2f).
+# A wake-delivered gateway worker has no ``HERMES_KANBAN_TASK`` env; its task
+# lives in the session binding (``sessions.task_id``). Intake binds BEFORE the
+# wake text reaches the agent (``bind_wake_task`` docstring), so one lookup per
+# process is correct and keeps the no-env gate free of per-tick DB reads.
+_bound_task_id_cache: Optional[str] = None
+_bound_task_id_resolved = False
+
+
+def _bound_task_id_cached() -> Optional[str]:
+    """Return the session-bound task id, resolved once per process.
+
+    Cached because the binding is written by intake before the worker's first
+    turn and cleared only when the task leaves the worker's hands (complete/
+    block) — after which this process has no further work to heartbeat.
+    """
+    global _bound_task_id_cache, _bound_task_id_resolved
+    if not _bound_task_id_resolved:
+        _bound_task_id_resolved = True
+        _bound_task_id_cache = _session_bound_task_id()
+    return _bound_task_id_cache
+
+
+def _worker_scope_task_id() -> Optional[str]:
+    """Env task id if present, else the one-shot session binding (t_6750fa2f).
+
+    Single resolution point for both runtime bridges (auto-heartbeat and
+    comment injection): a CLI-spawned worker carries ``HERMES_KANBAN_TASK``;
+    a wake-delivered gateway worker carries the session binding instead.
+    """
+    env_tid = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    return env_tid or _bound_task_id_cached()
+
 
 def heartbeat_current_worker_from_env() -> bool:
     """Best-effort: extend the kanban claim + bump board heartbeat for the
@@ -345,7 +378,11 @@ def heartbeat_current_worker_from_env() -> bool:
     the worst case is one extra DB write per race, which is harmless.
     """
     global _auto_heartbeat_last_attempt
-    tid = os.environ.get("HERMES_KANBAN_TASK") or _session_bound_task_id()
+    # t_6750fa2f: resolve env OR session binding — a wake-delivered gateway
+    # worker has no env, only the binding. Previously the caller gated this
+    # function on the env var alone, so wake workers never heartbeated and
+    # their claims rotted into boot-time rescues.
+    tid = _worker_scope_task_id()
     if not tid:
         return False
     import time as _time
@@ -406,7 +443,9 @@ def inject_new_comments_from_env(agent: Any) -> bool:
     the run started are injected. The worker's own authored comments (matched
     by ``USERNAME``) are skipped to avoid echoing itself.
     """
-    tid = os.environ.get("HERMES_KANBAN_TASK")
+    # t_6750fa2f: same root cause as the heartbeat bridge — env-only gating
+    # starved wake-delivered workers of operator-note injection too.
+    tid = _worker_scope_task_id()
     if not tid or agent is None or not hasattr(agent, "steer"):
         return False
     global _comment_poll_last_attempt

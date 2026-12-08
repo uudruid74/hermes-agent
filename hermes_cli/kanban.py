@@ -1902,7 +1902,7 @@ def _resolve_auto_decompose_settings(
     return (enabled, per_tick)
 
 
-def kick_dispatch(board: Optional[str] = None) -> None:
+def kick_dispatch(board: Optional[str] = None, *, reconcile_only: bool = False) -> None:
     """Run one dispatch tick NOW — the event-driven dispatcher (no polling).
 
     Called at state-change time (the notification hook below, mutating CLI
@@ -1914,6 +1914,10 @@ def kick_dispatch(board: Optional[str] = None) -> None:
 
     Set ``HERMES_KANBAN_DISPATCH_KICKS=0`` to disable (the test suite does;
     dispatch tests exercise ``dispatch_once`` with stub spawn functions).
+
+    ``reconcile_only`` (t_6750fa2f, Evan's rule): reclaim dead runs and
+    promote dependents but NEVER claim+spawn — a gateway restart must not
+    launch agents. Event-time kicks keep the default spawn behaviour.
     """
     if os.environ.get(_DISPATCH_KICK_ENV, "1").strip().lower() in {"0", "false", "no", "off"}:
         return
@@ -1924,7 +1928,7 @@ def kick_dispatch(board: Optional[str] = None) -> None:
         settings = dispatch_settings_from_config()
         conn = kb.connect(board=board)
         try:
-            kb.dispatch_once(conn, board=board, **settings)
+            kb.dispatch_once(conn, board=board, reconcile_only=reconcile_only, **settings)
         finally:
             conn.close()
     except Exception as exc:

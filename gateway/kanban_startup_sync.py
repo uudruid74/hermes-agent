@@ -172,7 +172,12 @@ class GatewayKanbanStartupSyncMixin:
         for b in boards:
             slug = b.get("slug") or _kb.DEFAULT_BOARD
             try:
-                await asyncio.to_thread(_kanban.kick_dispatch, slug)
+                # t_6750fa2f (Evan's rule): the restart pass reconciles state
+                # (reclaims dead claims, promotes dependents) but never
+                # launches agents. Spawning stays event-driven.
+                await asyncio.to_thread(
+                    _kanban.kick_dispatch, slug, reconcile_only=True,
+                )
             except Exception:
                 logger.exception("kanban startup sync: dispatch tick failed on %s", slug)
 

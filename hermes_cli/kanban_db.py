@@ -10345,6 +10345,7 @@ def dispatch_once(
     board: Optional[str] = None,
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
+    reconcile_only: bool = False,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
 
@@ -10379,6 +10380,7 @@ def dispatch_once(
             board=board,
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
+            reconcile_only=reconcile_only,
         )
     with _dispatch_tick_lock(db_path) as held:
         if not held:
@@ -10395,6 +10397,7 @@ def dispatch_once(
             board=board,
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
+            reconcile_only=reconcile_only,
         )
         # Still under the dispatch lock: opportunistically truncate the WAL
         # at a coarse interval so it cannot grow unbounded between restarts.
@@ -10415,6 +10418,7 @@ def _dispatch_once_locked(
     board: Optional[str] = None,
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
+    reconcile_only: bool = False,
 ) -> DispatchResult:
     """Run one dispatcher tick.
 
@@ -10586,6 +10590,13 @@ def _dispatch_once_locked(
             # bucket it as nonspawnable if the profile genuinely isn't
             # there, with the existing diagnostic.
             _default_assignee_resolved = True
+    # t_6750fa2f / comment 3312 (Evan): a gateway restart must never launch
+    # agents. The startup tick's job is to reconcile state — reclaim dead
+    # runs, promote dependents — NOT to claim+spawn ready work. With
+    # ``reconcile_only`` the ready loop below is skipped entirely; ready
+    # tasks stay ready for the next event-driven tick.
+    if reconcile_only:
+        return result
     for row in ready_rows:
         if max_spawn is not None and running_count + spawned >= max_spawn:
             break
