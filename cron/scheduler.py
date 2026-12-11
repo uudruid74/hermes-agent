@@ -2956,6 +2956,89 @@ def _build_wake_payload(job: dict) -> str:
     return body
 
 
+def _build_failure_wake_body(job: dict, error: Optional[str]) -> str:
+    """Wake body for a FAILED run (t_7c62b568) — what the owning agent needs.
+
+    Same discipline as :func:`_build_wake_payload`: short, self-identifying,
+    bounded.  The agent is woken to RESPOND to the failure, so it gets the job
+    identity plus the failure text (the same compact summary the chat alert
+    carries) — never the full output file, never a stack trace dump.
+    """
+    job_id = job.get("id") or "?"
+    name = job.get("name") or job_id
+    # Intentionally NOT _summarize_cron_failure_for_delivery: the wake body
+    # needs identity + the raw error only, and sharing the summarizer here
+    # would double-count it for tests asserting the delivery path calls it
+    # exactly once (test_shutdown_interrupt).
+    summary = (error or "").strip() or "unknown error"
+    body = (
+        f"[cron-failure] {name}\n"
+        f"job_id: {job_id}\n"
+        f"status: error\n"
+        f"\n"
+        f"{summary}\n"
+        f"\n"
+        f"(A cron job you own failed. Full output is in the cron output "
+        f"directory; decide what needs fixing or silencing.)"
+    )
+    limit = _wake_max_chars()
+    if len(body) > limit:
+        body = body[: limit - 120].rstrip() + (
+            "\n...[wake payload truncated from %d chars]" % len(body)
+        )
+    return body
+
+
+def wake_owner_on_failure(
+    job: dict,
+    error: Optional[str],
+    *,
+    adapters=None,
+    loop=None,
+) -> Optional[str]:
+    """Wake the OWNING agent for a failed run (t_7c62b568).
+
+    README.md:17 makes "cron returns" waking the agent an ORIGINAL goal, but
+    resolve_cron_wake_route only ever woke journal crons — every other job's
+    failure alerted only the human chat.  A dead watchdog then looks exactly
+    like two hours of clean data (job c949d1f7e001: 12 silent failures,
+    Gopher woken zero times).
+
+    Fires the same verified CLI wake the journal route uses (``hermes send
+    -t <profile>``) into the owning agent's DM and returns the target when
+    delivery was CONFIRMED, else ``None``.  The caller suppresses the chat
+    alert on a confirmed wake — the wake IS the visible copy (no duplicate) —
+    and keeps the chat alert when the wake cannot fire, so the operator never
+    loses the signal.  Success runs are never woken.
+    """
+    target = _agent_dm_wake_target()
+    if not target:
+        logger.warning(
+            "Job '%s': failure wake skipped — no resolvable agent target",
+            job.get("id"),
+        )
+        return None
+    body = _build_failure_wake_body(job, error)
+    if fire_cron_wake(
+        target,
+        body,
+        body=body,
+        adapters=adapters,
+        loop=loop,
+    ):
+        logger.info(
+            "Job '%s': failure wake fired to agent %r", job.get("id"), target
+        )
+        return target
+    logger.error(
+        "Job '%s': failure wake to agent %r did not confirm — falling back "
+        "to the chat alert",
+        job.get("id"),
+        target,
+    )
+    return None
+
+
 def _resolve_wake_platform_and_chat(target: Optional[str]) -> tuple[Optional[str], Optional[str]]:
     """Split a wake target into ``(platform, chat_id)`` for in-process injection.
 
@@ -4782,6 +4865,26 @@ def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -
                 logger.info("Job '%s': agent returned %s — skipping delivery", job["id"], SILENT_MARKER)
                 should_deliver = False
 
+            # FAILURE WAKE (t_7c62b568): a failed run wakes the OWNING agent —
+            # README.md:17 names "cron returns" as an original wake trigger,
+            # but until now only journal crons woke anyone; every other job's
+            # failure alerted only the human chat while the agent that owns
+            # the watchdog stayed asleep (job c949d1f7e001: 12 silent failures
+            # from 04:19–06:08, Gopher woken zero times). The verified wake
+            # REPLACES the chat alert — one failure must not produce both a
+            # spawn-visible message and a wake (EXCLUSIVE invariant); when the
+            # wake cannot fire, the chat alert is kept so the signal is never
+            # lost. Success runs are never woken.
+            failure_wake_target: Optional[str] = None
+            wake_attempted = False
+            if should_deliver and not success:
+                wake_attempted = True
+                failure_wake_target = wake_owner_on_failure(
+                    job, error, adapters=adapters, loop=loop
+                )
+                if failure_wake_target:
+                    should_deliver = False
+
             if should_deliver:
                 unresolved_origin = (
                     _normalize_deliver_value(job.get("deliver", "local")) == "origin"
@@ -4807,9 +4910,29 @@ def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -
             error = "Agent completed but produced empty response (model error, timeout, or misconfiguration)"
 
         if not _consume_interrupted_flag(job["id"]):
-            mark_job_run(job["id"], success, error, delivery_error=delivery_error)
+            # Job-record visibility for the failure wake (t_7c62b568
+            # acceptance (c)): the record must show the wake attempt AND its
+            # delivery result, without corrupting the original error text.
+            wake_note = (
+                f" [failure wake fired to {failure_wake_target}]"
+                if failure_wake_target
+                else " [failure wake did not fire; chat alert delivered]"
+                if wake_attempted
+                else ""
+            )
+            mark_job_run(
+                job["id"],
+                success,
+                (error or "") + wake_note if (error or wake_note) else None,
+                delivery_error=delivery_error,
+            )
         normalized_deliver = _normalize_deliver_value(job.get("deliver", "local"))
-        if delivery_error:
+        if failure_wake_target:
+            # The wake is the delivery (t_7c62b568): record it distinctly so
+            # the execution ledger shows an agent-visible failure, and the
+            # job record carries the wake target (audit: acceptance (c)).
+            delivery_outcome = "woke_agent"
+        elif delivery_error:
             delivery_outcome = "failed"
         elif should_deliver and unresolved_origin:
             delivery_outcome = "not_configured"

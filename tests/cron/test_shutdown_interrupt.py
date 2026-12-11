@@ -218,7 +218,8 @@ class TestRunOneJobHonoursInterruptedFlag:
              ) as mock_summarize, \
              patch("cron.scheduler._is_cron_silence_response", return_value=False), \
              patch("cron.scheduler._deliver_result", return_value=None) as mock_deliver, \
-             patch("cron.scheduler.mark_job_run"):
+             patch("cron.scheduler.mark_job_run"), \
+             patch("cron.scheduler.wake_owner_on_failure", return_value=None):
             result = sched.run_one_job(job)
 
         assert result is True
