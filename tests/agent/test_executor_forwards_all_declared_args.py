@@ -53,6 +53,16 @@ import pytest
 REPO = pathlib.Path(__file__).resolve().parents[2]
 EXECUTOR = REPO / "agent" / "tool_executor.py"
 
+# Marker for the generic signature-filtered forwarding shape (t_7bf97371):
+# `next_args` filtered against the tool's accepted signature — no literal
+# whitelist exists to drift.
+SIGNATURE_FORWARDED_MARKER = "__signature_forwarded__"
+SIGNATURE_FORWARDED = re.compile(
+    r"if key in _accepted\b"
+    r"|for key, value in next_args\.items\(\)\s*$"
+    r"|for key, value in next_args\.items\(\)\s*:\s*$"
+)
+
 # tool name -> (module, schema attribute candidates)
 SCHEMAS = {
     "plan": ("tools.plan", ["PLAN_SCHEMA"]),
@@ -87,6 +97,13 @@ def _forwarded_args(source: str) -> dict[str, set[str]]:
         body = source[start: min(candidates) if candidates else start + 6000]
         # A real call branch opens with `def _execute(next_args: ...)`.
         if "def _execute(next_args" not in body:
+            continue
+        if SIGNATURE_FORWARDED.search(body):
+            # Generic signature-filtered forwarding (t_7bf97371): kwargs are
+            # filtered against the tool's accepted signature, so nothing can
+            # drift. Report the marker; the parametrized check below resolves
+            # the callable's real signature instead of a literal list.
+            blocks[name] = {SIGNATURE_FORWARDED_MARKER}
             continue
         keys = set(re.findall(r'next_args\.get\(\s*"([a-z_0-9]+)"', body))
         if keys:
@@ -131,6 +148,27 @@ def test_executor_forwards_all_declared_args(tool, forwarded):
     module_name, attrs = SCHEMAS[tool]
     declared = _declared_args(module_name, attrs)
     forwarded_args = forwarded[tool]
+    if SIGNATURE_FORWARDED_MARKER in forwarded_args:
+        # Generic signature-filtered forwarding: the executor filters
+        # next_args against the tool's accepted signature, so every declared
+        # arg is forwarded by construction. Verify that holds rather than
+        # comparing literal next_args.get(...) lists (t_7bf97371).
+        tool_callable = getattr(
+            importlib.import_module(module_name), tool
+        )
+        accepted = set(
+            importlib.import_module("inspect")
+            .signature(tool_callable)
+            .parameters
+        )
+        dropped = sorted(declared - accepted)
+        assert not dropped, (
+            f"{tool}: schema declares argument(s) {dropped} that the tool "
+            f"function does not accept — the executor forwards via signature "
+            f"filter, so they are silently dropped. Add them to the tool "
+            f"signature or remove them from the schema."
+        )
+        return
     dropped = sorted(declared - forwarded_args)
     assert not dropped, (
         f"{tool}: tool_executor.py drops declared argument(s) {dropped}. "
@@ -152,6 +190,11 @@ def test_executor_forwards_only_declared_args(forwarded):
     for tool, keys in sorted(forwarded.items()):
         module_name, attrs = SCHEMAS[tool]
         declared = _declared_args(module_name, attrs)
+        if SIGNATURE_FORWARDED_MARKER in keys:
+            # Generic signature-filtered forwarding: only args the callable
+            # accepts reach the tool, so an undeclared-schema arg cannot
+            # produce a TypeError at the executor boundary (t_7bf97371).
+            continue
         extra = sorted(keys - declared)
         assert not extra, (
             f"{tool}: tool_executor.py forwards undeclared argument(s) {extra}. "

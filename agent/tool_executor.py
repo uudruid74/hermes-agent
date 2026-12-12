@@ -1621,52 +1621,32 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
         elif function_name == "plan":
             def _execute(next_args: dict) -> Any:
                 from tools.plan import plan as _plan
-                return _plan(
-                    agent=agent,
-                    command=next_args.get("command", ""),
-                    title=next_args.get("title"),
-                    goal=next_args.get("goal"),
-                    steps=next_args.get("steps"),
-                    temp=next_args.get("temp"),
-                    summary=next_args.get("summary"),
-                    project=next_args.get("project"),
-                    assignee=next_args.get("assignee"),
-                    resume=next_args.get("resume"),
-                    reason=next_args.get("reason"),
-                    task_id=next_args.get("task_id"),
-                    board=next_args.get("board"),
-                    cron=next_args.get("cron"),
-                    root=next_args.get("root"),
-                    kind=next_args.get("kind") or "normal",
-                    debug_plan_id=next_args.get("debug_plan_id"),
-                    pre_approved=next_args.get("pre_approved", False),
-                    # `decision` and `step` are declared in the tool schema;
-                    # keep this explicit forwarding list aligned with the
-                    # registered plan handler.
-                    decision=next_args.get("decision"),
-                    step=next_args.get("step"),
-                    # `response` (the deny message / tool-limit ask answer,
-                    # t_6a55f4d6 step 1) is declared in the schema — forward
-                    # it or a routed ask silently loses its answer. `question`
-                    # used to ride here too (the F2 clarify channel) but plan
-                    # clarify was removed (t_630b00b0) and the answer channel
-                    # is /review now (t_dde3a92b): plan() has no `question`
-                    # parameter and forwarding one broke EVERY plan call with
-                    # "plan() got an unexpected keyword argument 'question'"
-                    # (t_d979ec8d).
-                    response=next_args.get("response"),
-                    # Same whitelist gap: `new` accepts a parent_task_id to nest
-                    # a sub-plan, and the schema declares it — but it was not
-                    # forwarded here, so a nested plan silently became a root
-                    # plan.
-                    parent_task_id=next_args.get("parent_task_id"),
-                    # Same whitelist gap: `file` is declared in the schema and
-                    # honored by plan() (import/export, febeb3c713) — but not
-                    # forwarded here, so `import` reported "'import' requires
-                    # file" and `export` returned markdown instead of writing
-                    # the file.
-                    file=next_args.get("file"),
-                )
+                import inspect as _inspect
+                # Generic forwarding (t_7bf97371): this branch used to be a
+                # hand-maintained next_args.get(...) whitelist, and it drifted
+                # from the schema four separate times (question — broke every
+                # call, t_d979ec8d; parent_task_id; file — febeb3c713;
+                # response — t_6a55f4d6) before dropping ELEVEN declared args
+                # at once (child/content_type/creator/filename/limit/op/
+                # parent/path/result/status/url). The whitelist cannot drift
+                # again because there is no whitelist: kwargs are filtered
+                # against plan()'s accepted signature, so schema args are
+                # forwarded automatically and unknown/hallucinated keys (and
+                # `question`, which plan() genuinely has no parameter for —
+                # answer channel is /review per t_dde3a92b) are dropped by
+                # construction. The two coercions below reproduce the old
+                # explicit defaults; agent= is always ours, never the model's.
+                _accepted = _inspect.signature(_plan).parameters
+                kwargs = {
+                    key: value
+                    for key, value in next_args.items()
+                    if key in _accepted
+                }
+                kwargs["agent"] = agent
+                kwargs.setdefault("command", "")
+                kwargs["kind"] = next_args.get("kind") or "normal"
+                kwargs["pre_approved"] = next_args.get("pre_approved", False)
+                return _plan(**kwargs)
             function_result, function_args, middleware_trace, _execution_blocked = _managed_values(_run_agent_tool_execution_middleware(
                 agent,
                 function_name=function_name,
