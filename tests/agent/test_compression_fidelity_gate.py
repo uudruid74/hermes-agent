@@ -254,10 +254,26 @@ class TestArmIsolation:
         module, _, _ = load_phase1_module(REPO_ROOT, "68d1e5fc56")
         import agent.internal_compression_fallback as head
 
-        assert (
-            inspect.signature(module.build_internal_fallback)
-            == inspect.signature(head.build_internal_fallback)
-        )
+        # Additive-compat comparison (t_f5a8646c): the head module may gain
+        # OPTIONAL keyword parameters the pinned Phase-1 module predates —
+        # the compressor filters kwargs by signature before calling. Every
+        # Phase-1 parameter must still exist with the same name/kind/default;
+        # new head-only parameters must be optional (have defaults).
+        phase1_params = inspect.signature(module.build_internal_fallback).parameters
+        head_params = inspect.signature(head.build_internal_fallback).parameters
+        for name, param in phase1_params.items():
+            assert name in head_params, f"head dropped Phase-1 parameter {name}"
+            assert param.kind == head_params[name].kind, (
+                f"head changed parameter kind of {name}"
+            )
+            assert param.default == head_params[name].default, (
+                f"head changed default of {name}"
+            )
+        for name, param in head_params.items():
+            if name not in phase1_params:
+                assert param.default is not param.empty, (
+                    f"head-only parameter {name} must be optional"
+                )
 
 
 # ------------------------------------------------------------- CLI smoke

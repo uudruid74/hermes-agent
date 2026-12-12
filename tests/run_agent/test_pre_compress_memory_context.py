@@ -49,7 +49,7 @@ def test_memory_and_active_plan_context_reach_builtin_compressor(monkeypatch):
     monkeypatch.setattr(
         plan_binding_adapter,
         "active_plan_compression_context",
-        lambda _agent: ("full active plan", "minimal active plan"),
+        lambda _agent: ("full active plan", "minimal active plan", "upcoming step text"),
     )
     manager = MagicMock()
     manager.on_pre_compress.return_value = "Checkpoint id: ctx-orchestrator"
@@ -64,6 +64,7 @@ def test_memory_and_active_plan_context_reach_builtin_compressor(monkeypatch):
         memory_context="",
         plan_context="",
         minimal_plan_context="",
+        upcoming_step_context="",
     ):
         received.update(
             current_tokens=current_tokens,
@@ -72,6 +73,7 @@ def test_memory_and_active_plan_context_reach_builtin_compressor(monkeypatch):
             memory_context=memory_context,
             plan_context=plan_context,
             minimal_plan_context=minimal_plan_context,
+            upcoming_step_context=upcoming_step_context,
         )
         return [incoming[0], incoming[-1]]
 
@@ -96,6 +98,7 @@ def test_memory_and_active_plan_context_reach_builtin_compressor(monkeypatch):
         "memory_context": "Checkpoint id: ctx-orchestrator",
         "plan_context": "full active plan",
         "minimal_plan_context": "minimal active plan",
+        "upcoming_step_context": "upcoming step text",
     }
 
 

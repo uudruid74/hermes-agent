@@ -1389,6 +1389,7 @@ def _supported_compression_kwargs(
     memory_context: str,
     plan_context: str = "",
     minimal_plan_context: str = "",
+    upcoming_step_context: str = "",
 ) -> dict:
     """Return only compression kwargs accepted by an engine callable.
 
@@ -1408,6 +1409,8 @@ def _supported_compression_kwargs(
         candidates["plan_context"] = plan_context
     if minimal_plan_context:
         candidates["minimal_plan_context"] = minimal_plan_context
+    if upcoming_step_context:
+        candidates["upcoming_step_context"] = upcoming_step_context
     try:
         parameters = inspect.signature(compress_fn).parameters
     except (TypeError, ValueError):
@@ -2837,13 +2840,18 @@ def compress_context(
         # plugin engines receive it only when their signature opts in below.
         plan_context = ""
         minimal_plan_context = ""
+        upcoming_step_context = ""
         if accepts_plan_context:
             try:
                 from tools.plan_binding_adapter import active_plan_compression_context
 
                 active_plan_contexts = active_plan_compression_context(agent)
                 if active_plan_contexts is not None:
-                    plan_context, minimal_plan_context = active_plan_contexts
+                    (
+                        plan_context,
+                        minimal_plan_context,
+                        upcoming_step_context,
+                    ) = active_plan_contexts
             except (ImportError, OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
                 logger.warning(
                     "active Plan context unavailable during compression: %s: %s",
@@ -2872,6 +2880,7 @@ def compress_context(
             memory_context=memory_context,
             plan_context=plan_context,
             minimal_plan_context=minimal_plan_context,
+            upcoming_step_context=upcoming_step_context,
         )
         if memory_context.strip() and "memory_context" not in compress_kwargs:
             engine_name = getattr(

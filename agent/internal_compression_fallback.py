@@ -2551,6 +2551,32 @@ def _newest_step_change_number(messages: list[dict[str, Any]]) -> int | None:
     return None
 
 
+def _upcoming_step_reference_units(
+    upcoming_step_context: str,
+) -> list[_Unit]:
+    """Ranking reference for a step-change heap (t_f5a8646c).
+
+    Wraps the upcoming step's text + expansion as one synthetic reference
+    unit. The scoring machinery treats it exactly like a recent-tail
+    reference unit (TF-IDF relevance against it), but it is not emitted —
+    it only steers which middle units survive. ``role="user"`` so
+    relevance is computed on full content rather than the tool-role
+    entity-only path. Empty context → no reference (callers fall back to
+    the default recent-tail reference).
+    """
+    text = (upcoming_step_context or "").strip()
+    if not text:
+        return []
+    return [
+        _Unit(
+            text=text,
+            order=(-1,),
+            token_count=estimate_tokens_rough(text),
+            role="user",
+        )
+    ]
+
+
 def _add_plan_lexrank_area(
     messages: list[dict[str, Any]],
     *,
@@ -2564,6 +2590,7 @@ def _add_plan_lexrank_area(
     marker_recent_count: int = 0,
     tool_units: list[_Unit] | None = None,
     extras: Sequence["_Unit | _TrailLine"] = (),
+    upcoming_step_context: str = "",
 ) -> tuple[str, int]:
     """Spend the leftover plan budget on the ranked middle (Evan, 2026-09-15).
 
@@ -2586,6 +2613,13 @@ def _add_plan_lexrank_area(
     # steps and is noise for the step being worked.  With no marker the
     # boundary is ``head_count`` and the whole middle ranks, as before.
     rank_start = _plan_step_change_index(messages, head_count, tail_start)
+    # Step-change relevance reference (t_f5a8646c, Evan 2026-12-12): a
+    # compaction fired by a step advancement must rank against the
+    # UPCOMING step's text + expansion, not the recent tail — the recent
+    # work belongs to the step that just finished. Non-empty only when the
+    # caller (the compressor) saw a step-change trigger; empty falls back
+    # to the default recent-tail reference.
+    step_reference_units = _upcoming_step_reference_units(upcoming_step_context)
     middle_messages = messages[rank_start:tail_start]
     if not middle_messages and not tool_units:
         if selection_telemetry is not None:
@@ -2618,6 +2652,7 @@ def _add_plan_lexrank_area(
         semantic=True,
         selection_telemetry=selection_telemetry,
         tool_boost=True,
+        reference_units=step_reference_units or None,
     )
     if not ranked:
         if selection_telemetry is not None:
@@ -3751,6 +3786,7 @@ def build_internal_fallback(
     target_tokens: int,
     plan_context: str = "",
     minimal_plan_context: str = "",
+    upcoming_step_context: str = "",
     memory_context: str = "",
     previous_summary: str = "",
     protected_memory: "ProtectedMemory | None" = None,
@@ -3764,6 +3800,13 @@ def build_internal_fallback(
     (Evan, 2026-09-15): deterministic compression has no failure rung, so an
     over-target or degenerate budget yields the tightest payload this
     selector can assemble rather than stranding the session.
+
+    ``upcoming_step_context`` (t_f5a8646c): the upcoming step's text plus
+    expansion. When non-empty the plan heap ranks against it as the
+    relevance reference instead of the recent tail — a step-change
+    compaction wants units central to the step the session is about to
+    walk, not the finished step's payload. Scoped to the caller that
+    supplies it (step-change trigger only); the planless heap ignores it.
 
     ``protected_memory`` carries the Protected area's state between
     compactions, and ``session_subject`` is the subject those keys were
@@ -4078,6 +4121,7 @@ def build_internal_fallback(
                 marker_recent_count=marker_recent_count,
                 tool_units=tool_units,
                 extras=extras,
+                upcoming_step_context=upcoming_step_context,
             )
             # Stage 0.3: the fold is applied ONCE — `gated_summary` above — and
             # the heap's budget math (`_fits` inside
@@ -4130,6 +4174,7 @@ def build_internal_fallback(
             marker_recent_count=marker_recent_count,
             tool_units=tool_units,
             extras=minimal_extras,
+            upcoming_step_context=upcoming_step_context,
         )
         summary = _with_prior_summary(summary, previous_summary, target_tokens)
         return make_result(

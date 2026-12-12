@@ -794,12 +794,16 @@ def test_active_plan_compression_context_is_read_only_and_summary_aware(monkeypa
     contexts = plan_binding_adapter.active_plan_compression_context(agent)
 
     assert contexts is not None
-    full, minimal = contexts
+    full, minimal, upcoming = contexts
     assert "Task: Compression plan" in full
     assert "Summary: Inspection complete" in full
     assert "Goal: survive provider failure" in minimal
     assert "Current step 1/2: inspect" in minimal
     assert "Summary: Inspection complete" in minimal
+    # Upcoming-step reference (t_f5a8646c): the CURRENT step's text is the
+    # step the session is about to walk — "inspect", not "implement".
+    assert "inspect" in upcoming
+    assert "implement" not in upcoming
     assert [tuple(row) for row in conn.execute("SELECT * FROM execution_bindings")] == before
     assert conn.execute("SELECT task_stepno FROM tasks WHERE id=?", (task_id,)).fetchone()[0] == 1
 

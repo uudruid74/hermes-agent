@@ -836,3 +836,170 @@ def test_prefix_shortening_does_not_widen_the_lexrank_budget():
     assert "SQLite migration needs" in fallback.summary
     assert "sessions index before" in fallback.summary
     assert "garden weather" not in fallback.summary
+
+
+# --- Step-change relevance reference (t_f5a8646c, Evan 2026-12-12) -------
+# "let's use the expanded step text to lexrank when we compact due to a
+# step advancement": a step-change compaction ranks the heap against the
+# UPCOMING step's text + expansion, not the recent tail — the recent work
+# belongs to the step that just finished.
+
+
+def test_step_change_reference_steers_heap_to_upcoming_step():
+    """With the reference supplied, units relevant to the upcoming step
+    beat units relevant only to the recent (finished-step) tail."""
+    # The middle contains one cluster about the upcoming step's work and
+    # one cluster that only matches the recent tail's wording.
+    messages = [
+        _message("system", "system prompt"),
+        _message("user", "opening request"),
+        _message("assistant", "The kubernetes rollout needs the deployment yaml."),
+        _message("user", "The kubernetes rollout gate needs a rollback plan."),
+        _message("assistant", "Document the rollback plan before the rollout."),
+        _message("user", "A recipe needs flour and butter."),
+        _message("user", "How should we finish the kubernetes rollout?"),
+        _message("assistant", "Final tail note about the recipe."),
+    ]
+
+    fallback = build_internal_fallback(
+        messages,
+        protect_head_count=2,
+        protect_last_n=2,
+        target_tokens=180,
+        plan_context="Task: Ops plan",
+        minimal_plan_context="Goal: ship ops",
+        upcoming_step_context=(
+            "Validate the kubernetes rollout gate\n"
+            "Spec: check the deployment yaml and the rollback plan"
+        ),
+    )
+
+    assert fallback is not None
+    assert fallback.mode == "plan"
+    assert "kubernetes rollout needs the deployment yaml" in fallback.summary
+    assert "rollback plan before the rollout" in fallback.summary
+    assert "recipe" not in fallback.summary
+
+
+def test_no_step_reference_keeps_default_recent_tail_ranking():
+    """Without the reference the plan heap ranks against the recent tail
+    exactly as before (the default ``_rank_units`` reference)."""
+    messages = [
+        _message("system", "system prompt"),
+        _message("user", "opening request"),
+        _message("assistant", "SQLite migration needs a sessions index."),
+        _message("user", "Add the sessions index before changing queries."),
+        _message("user", "A recipe needs flour and butter."),
+        _message("user", "recent question"),
+        _message("assistant", "recent answer about SQLite index work"),
+    ]
+
+    fallback = build_internal_fallback(
+        messages,
+        protect_head_count=2,
+        protect_last_n=2,
+        target_tokens=180,
+        plan_context="Task: Ops plan",
+        minimal_plan_context="Goal: ship ops",
+        upcoming_step_context="",
+    )
+
+    assert fallback is not None
+    assert fallback.mode == "plan"
+    assert "SQLite migration needs a sessions index" in fallback.summary
+    assert "recipe" not in fallback.summary
+    assert "recent answer about SQLite index work" not in fallback.summary
+
+
+def test_step_reference_unit_is_never_emitted():
+    """The synthetic reference only steers scoring — its own text must not
+    leak into the emitted payload."""
+    reference = "UNIQUE-REFERENCE-TOKEN validate the deployment yaml"
+    messages = [
+        _message("system", "system prompt"),
+        _message("user", "opening request"),
+        _message("assistant", "SQLite migration needs a sessions index."),
+        _message("user", "Add the sessions index before changing queries."),
+    ]
+
+    fallback = build_internal_fallback(
+        messages,
+        protect_head_count=1,
+        protect_last_n=1,
+        target_tokens=200,
+        plan_context="Task: Ops plan",
+        minimal_plan_context="Goal: ship ops",
+        upcoming_step_context=reference,
+    )
+
+    assert fallback is not None
+    assert "UNIQUE-REFERENCE-TOKEN" not in fallback.summary
+
+
+def test_compressor_passes_reference_only_on_step_change_trigger(monkeypatch):
+    """The gate lives in compress(): the reference reaches
+    build_internal_fallback only when the pending boundary reason is
+    'boundary_step_change'; a threshold compaction ignores it."""
+    compressor = ContextCompressor(
+        model="ornith-1.5-9b-uncensored",
+        config_context_length=78_080,
+        threshold_percent=0.80,
+        summary_target_ratio=0.15,
+        quiet_mode=True,
+        protect_first_n=1,
+        protect_last_n=8,
+    )
+    monkeypatch.setattr(compressor, "_generate_summary", lambda *_args, **_kwargs: None)
+    messages = _compressor_messages()
+    reference = "upcoming step: verify the sessions index"
+
+    received: dict = {}
+
+    def capture_build_internal_fallback(*args, **kwargs):
+        received["upcoming_step_context"] = kwargs.get("upcoming_step_context")
+        return _InternalFallbackStub()
+
+    class _InternalFallbackStub:
+        summary = "[CONTEXT WINDOW COMPRESSED]"
+        head_count = 1
+        tail_start = len(messages) - 8
+        mode = "plan"
+        selection_telemetry: dict = {}
+        protected_memory = None
+
+    monkeypatch.setattr(
+        "agent.context_compressor.build_internal_fallback",
+        capture_build_internal_fallback,
+    )
+
+    # Step-change trigger armed → reference flows through.
+    compressor._pending_boundary_reason = "boundary_step_change"
+    compressor.compress(
+        messages,
+        plan_context="Task: Ops plan",
+        minimal_plan_context="Goal: ship ops",
+        upcoming_step_context=reference,
+    )
+    assert received["upcoming_step_context"] == reference
+
+    # Threshold trigger (no pending reason) → reference withheld.
+    received.clear()
+    compressor._pending_boundary_reason = None
+    compressor.compress(
+        messages,
+        plan_context="Task: Ops plan",
+        minimal_plan_context="Goal: ship ops",
+        upcoming_step_context=reference,
+    )
+    assert received["upcoming_step_context"] == ""
+
+    # Subject-change trigger → reference withheld (scoped to step change).
+    received.clear()
+    compressor._pending_boundary_reason = "boundary_subject_change"
+    compressor.compress(
+        messages,
+        plan_context="Task: Ops plan",
+        minimal_plan_context="Goal: ship ops",
+        upcoming_step_context=reference,
+    )
+    assert received["upcoming_step_context"] == ""

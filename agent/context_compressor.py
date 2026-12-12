@@ -17,6 +17,7 @@ Improvements over v2:
 """
 
 import hashlib
+import inspect
 import json
 import logging
 import sqlite3
@@ -6253,6 +6254,7 @@ This compaction should PRIORITISE preserving all information related to the focu
         memory_context: str = "",
         plan_context: str = "",
         minimal_plan_context: str = "",
+        upcoming_step_context: str = "",
     ) -> List[Dict[str, Any]]:
         """Compress conversation messages by summarizing middle turns.
 
@@ -6293,6 +6295,11 @@ This compaction should PRIORITISE preserving all information related to the focu
                 per-step summaries, for the internal fallback.
             minimal_plan_context: Goal, current step, and current-step summary
                 used only when the full Plan plus recent tail cannot fit.
+            upcoming_step_context: Upcoming step's text plus expansion
+                (t_f5a8646c). When the active trigger is a plan step-change
+                the internal fallback's LexRank heap ranks against this
+                reference instead of the recent tail; any other trigger
+                (or no active plan) ignores it.
         """
         # Reset per-call summary failure state — callers inspect these fields
         # after compress() returns to decide whether to surface a warning.
@@ -6706,8 +6713,19 @@ This compaction should PRIORITISE preserving all information related to the focu
         # failure rung (Evan, 2026-09-15). build_internal_fallback always
         # assembles a payload, so there is no abort branch here.
         if not summary:
-            fallback = build_internal_fallback(
-                messages,
+            # Step-change reference (t_f5a8646c): rank against the upcoming
+            # step ONLY when the active trigger is a plan step change — a
+            # threshold compaction keeps the default newest-work reference.
+            # The pending reason is still armed here (it commits only after a
+            # completed compaction), so this read is the trigger truth.
+            _step_reference = (
+                upcoming_step_context
+                if getattr(self, "_pending_boundary_reason", None)
+                == "boundary_step_change"
+                else ""
+            )
+            fallback_kwargs = dict(
+                messages=messages,
                 protect_head_count=self._protect_head_size(messages),
                 protect_last_n=self.protect_last_n,
                 target_tokens=max(
@@ -6717,6 +6735,7 @@ This compaction should PRIORITISE preserving all information related to the focu
                 ),
                 plan_context=plan_context,
                 minimal_plan_context=minimal_plan_context,
+                upcoming_step_context=_step_reference,
                 memory_context=memory_context,
                 previous_summary=self._previous_summary or "",
                 protected_memory=self._protected_memory,
@@ -6724,6 +6743,30 @@ This compaction should PRIORITISE preserving all information related to the focu
                 marker_recent_count=self.protect_last_n,
                 null_mode=(internal_only is None),
             )
+            # Signature filter (same contract as
+            # conversation_compression._supported_compression_kwargs): the A/B
+            # harness swaps in older fallback modules whose
+            # build_internal_fallback predates a given kwarg. Older modules
+            # ignore what they don't accept — the reference is an optional
+            # relevance hint, not a required input. A VAR_KEYWORD signature
+            # accepts everything (no filtering).
+            try:
+                _fallback_params = inspect.signature(
+                    build_internal_fallback
+                ).parameters
+                _accepts_var_keyword = any(
+                    parameter.kind is inspect.Parameter.VAR_KEYWORD
+                    for parameter in _fallback_params.values()
+                )
+                if not _accepts_var_keyword:
+                    fallback_kwargs = {
+                        name: value
+                        for name, value in fallback_kwargs.items()
+                        if name in _fallback_params
+                    }
+            except (TypeError, ValueError):
+                pass
+            fallback = build_internal_fallback(**fallback_kwargs)
             # Carry the Protected area's state to the next compaction.  The
             # returned value is immutable; we only ever replace the
             # reference (Evan, 2026-09-18).

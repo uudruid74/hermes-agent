@@ -2138,8 +2138,13 @@ def _format_plan(conn, task, *, include_summaries: bool, minimal: bool = False) 
     return "\n".join(lines)
 
 
-def active_plan_compression_context(agent) -> Optional[tuple[str, str]]:
-    """Return full and minimal context for the active Plan without rebinding it."""
+def active_plan_compression_context(agent) -> Optional[tuple[str, str, str]]:
+    """Return full, minimal, and upcoming-step context for the active Plan.
+
+    The third element is the upcoming step's text plus its expansion
+    (t_f5a8646c) — the relevance reference for a step-change compaction.
+    Empty string when the plan has no resolvable current step.
+    """
 
     conn = _legacy()._get_kanban_db()
     _key, binding, error = _current(conn, agent)
@@ -2148,9 +2153,24 @@ def active_plan_compression_context(agent) -> Optional[tuple[str, str]]:
     task = conn.execute("SELECT * FROM tasks WHERE id = ?", (binding.task_id,)).fetchone()
     if task is None:
         return None
+    # Upcoming-step text for step-change compaction (t_f5a8646c): the
+    # current step and its expansion are the frame the session is about
+    # to walk, so a step-boundary compaction ranks against them instead
+    # of the recent tail. Absent step → "" (rankers fall back to the
+    # default reference).
+    steps = json.loads(task["task_steps"] or "[]")
+    stepno = task["task_stepno"] or 1
+    expansions = _step_expansions(task)
+    upcoming = ""
+    if 0 < stepno <= len(steps):
+        upcoming = str(steps[stepno - 1] or "")
+        expansion = expansions.get(stepno, "")
+        if expansion:
+            upcoming = f"{upcoming}\n{expansion}"
     return (
         _format_plan(conn, task, include_summaries=True),
         _format_plan(conn, task, include_summaries=True, minimal=True),
+        upcoming,
     )
 
 

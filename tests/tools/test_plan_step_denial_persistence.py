@@ -81,7 +81,7 @@ def test_active_plan_compression_context_includes_denial(monkeypatch):
 
     contexts = plan_binding_adapter.active_plan_compression_context(worker)
     assert contexts is not None
-    full, minimal = contexts
+    full, minimal, _upcoming = contexts
     assert "Denied: view() shadows builtin list" in full
     assert "Denied: view() shadows builtin list" in minimal
 
