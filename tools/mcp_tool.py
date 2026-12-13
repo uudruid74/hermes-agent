@@ -27,6 +27,27 @@ Example config::
         max_lifetime_seconds: 86400     # optional stdio recycle after age
         # The recycle settings may also live under lifecycle: {...}.
         # Use 0 to disable either recycle limit.
+        #
+        # Lazy spawn + idle exit (t_69238ce7) — DEFAULT ON for every server:
+        #   lazy: true              # default true; false = eager connect
+        #                           # at startup (emergency opt-out)
+        #   idle_exit_seconds: 600  # default 600 when lazy; 0 disables
+        #                           # reaping. After this idle period the
+        #                           # stdio child process tree is torn down,
+        #                           # the schema cache entry is written, and
+        #                           # the server is dormant until the next
+        #                           # call (state survives: pente board
+        #                           # state is in SQL, CRG's index is on
+        #                           # disk; camofox/voicebox/cave-painter
+        #                           # processes existing only on demand is
+        #                           # the point).
+        #   cold_start_timeout: 15  # seconds the FIRST call may spend
+        #                           # spawning + initializing the dormant
+        #                           # server, ON TOP of the tool budget
+        #                           # (cave-painter/voicebox want 60s).
+        # With lazy: true and NO schema-cache entry yet (first ever boot,
+        # or command/args changed): the server connects ONCE at startup to
+        # populate the cache, then behaves as dormant thereafter.
       github:
         command: "npx"
         args: ["-y", "@modelcontextprotocol/server-github"]
@@ -329,6 +350,19 @@ _MCP_LOG_LEVEL_MAP = {
 
 _DEFAULT_TOOL_TIMEOUT = 300      # seconds for tool calls
 _DEFAULT_CONNECT_TIMEOUT = 60    # seconds for initial connection per server
+
+# Lazy spawn + idle exit (t_69238ce7, default ON for every server):
+# a lazy server registers its tools from the persistent schema cache
+# (tools/mcp_schema_cache.py) WITHOUT spawning the stdio child at startup,
+# then connects on the first tool call and is reaped back to dormant after
+# ``idle_exit_seconds`` of no calls. ``idle_exit_seconds: 0`` disables
+# reaping; ``lazy: false`` restores eager connect-at-startup for
+# emergencies. No per-server exemptions: state is preserved by design
+# (pente board state lives in SQL, camofox's browser is exactly what must
+# NOT idle in RAM, voicebox unloading models is the goal, cave-painter's
+# GIMP spawn is covered by a longer cold_start_timeout).
+_DEFAULT_IDLE_EXIT_SECONDS = 600.0
+_DEFAULT_COLD_START_TIMEOUT = 15.0
 _MAX_RECONNECT_RETRIES = 5
 _MAX_INITIAL_CONNECT_RETRIES = 3 # retries for the very first connection attempt
 _MAX_BACKOFF_SECONDS = 60
@@ -1832,6 +1866,7 @@ class MCPServerTask:
         "_idle_timeout_seconds", "_max_lifetime_seconds", "_recycled_reason",
         "initialize_result", "_ping_unsupported",
         "_reconnect_retries", "_session_proven", "_was_parked",
+        "_lazy_dormant",
     )
 
     def __init__(self, name: str):
@@ -1866,6 +1901,12 @@ class MCPServerTask:
         # until the session proves healthy again — used to log the
         # parked→revived transition exactly once.
         self._was_parked: bool = False
+        # t_69238ce7: True while this server is registered from the schema
+        # cache WITHOUT a live child process (lazy spawn). The first tool
+        # call cold-starts the real transport via _get_connected_server_
+        # for_call; the stdio idle recycle (idle_exit_seconds) brings it
+        # back to this state after idle periods.
+        self._lazy_dormant: bool = False
         self._auth_type: str = ""
         self._refresh_lock = asyncio.Lock()
         # MCP stdio sessions are a single JSON-RPC stream. Some servers emit
@@ -2993,6 +3034,13 @@ class MCPServerTask:
             self._tools = await _paginate_full_list(
                 self.session.list_tools, "tools", self.name
             )
+        # Persist the manifest for lazy re-registration: the next gateway
+        # boot registers this server dormant (no child process) from the
+        # schema cache, and idle-exit recycling relies on the entry being
+        # current (t_69238ce7). Written on EVERY successful live connect —
+        # initial discovery, reconnects, and cold starts alike — so the
+        # cache can never go stale while the server is running.
+        _write_schema_cache_for_server(self)
         self._register_discovered_tools_if_needed()
 
     def _register_discovered_tools_if_needed(self) -> None:
@@ -4570,14 +4618,246 @@ def _request_lazy_reconnect(server_name: str, server: MCPServerTask) -> bool:
         return False
 
 
+# ---------------------------------------------------------------------------
+# Lazy spawn + idle exit (t_69238ce7) — schema-cache registration, on-demand
+# cold start. Default ON for every server; no stateful exemptions.
+# ---------------------------------------------------------------------------
+
+def _get_lazy_flags(config: dict) -> tuple[bool, Optional[float], float]:
+    """Resolve the lazy/idle-exit/cold-start knobs for one server config.
+
+    Defaults (brief t_69238ce7): ``lazy: true``, ``idle_exit_seconds: 600``,
+    ``cold_start_timeout: 15`` — all per-server overridable. An explicit
+    ``idle_exit_seconds: 0`` disables idle reaping for that server (stored
+    config wins over the default; 0 means "never reap", matching
+    _get_lifecycle_seconds' 0-means-disabled convention).
+    """
+    lazy = _parse_boolish(config.get("lazy", True), default=True)
+    raw_idle = config.get("idle_exit_seconds")
+    if raw_idle is None:
+        idle_seconds: Optional[float] = (
+            _DEFAULT_IDLE_EXIT_SECONDS if lazy else None
+        )
+    else:
+        try:
+            idle_seconds = float(raw_idle)
+            if idle_seconds < 0:
+                logger.warning(
+                    "MCP config idle_exit_seconds must be >= 0; ignoring %r",
+                    raw_idle,
+                )
+                idle_seconds = None
+        except (TypeError, ValueError):
+            logger.warning(
+                "MCP config idle_exit_seconds must be a number; ignoring %r",
+                raw_idle,
+            )
+            idle_seconds = None
+    try:
+        cold = float(config.get("cold_start_timeout", _DEFAULT_COLD_START_TIMEOUT))
+        if cold <= 0:
+            cold = _DEFAULT_COLD_START_TIMEOUT
+    except (TypeError, ValueError):
+        cold = _DEFAULT_COLD_START_TIMEOUT
+    return lazy, idle_seconds, cold
+
+
+def _tool_namespace(name: str, description: str, input_schema: Any):
+    """Build the mcp_tool-like object _convert_mcp_schema/_register expect."""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        name=name,
+        description=description,
+        inputSchema=input_schema,
+    )
+
+
+def _write_schema_cache_for_server(server: MCPServerTask) -> None:
+    """Persist the server's live tool manifest to the schema cache.
+
+    Runs after every successful tools/list (initial discovery, reconnect,
+    cold start). Failures are logged and swallowed — the cache is an
+    optimization, never a correctness dependency: a missing entry just
+    costs one eager connect at next boot.
+    """
+    try:
+        from tools import mcp_schema_cache
+
+        fingerprint = mcp_schema_cache.config_fingerprint(server._config)
+        tools = [
+            {
+                "name": t.name,
+                "description": t.description or "",
+                "inputSchema": _normalize_mcp_input_schema(t.inputSchema),
+            }
+            for t in server._tools
+        ]
+        mcp_schema_cache.write_cache_entry(
+            server.name,
+            fingerprint,
+            tools=tools,
+        )
+    except Exception as exc:
+        logger.debug(
+            "MCP server '%s': schema cache write failed: %s", server.name, exc
+        )
+
+
+def _register_dormant_server(name: str, config: dict) -> List[str]:
+    """Register a lazy server's tools from the schema cache WITHOUT spawning.
+
+    Builds a dormant MCPServerTask (no run task, no session, no child
+    process) from the cached manifest and registers its tool definitions so
+    they appear in the agent snapshot and are callable exactly like live
+    tools — the first call cold-starts the real transport.
+
+    Utility tools (resources/prompts) are NOT registered dormant: their
+    handlers need the server's live capability advertisement. They appear
+    after the first cold start, which is the same behavior a server whose
+    cache has no entry gets.
+
+    Returns the list of registered tool names (empty when nothing usable
+    was cached — the caller must then connect eagerly to populate it).
+    """
+    from types import SimpleNamespace
+
+    from tools import mcp_schema_cache
+
+    fingerprint = mcp_schema_cache.config_fingerprint(config)
+    entry = mcp_schema_cache.get_cached_entry(name, fingerprint)
+    if entry is None:
+        return []
+
+    server = MCPServerTask(name)
+    server._config = config
+    server.tool_timeout = config.get("timeout", _DEFAULT_TOOL_TIMEOUT)
+    cached_tools = mcp_schema_cache.tools_from_cache_entry(entry)
+    if not cached_tools:
+        return []
+    server._tools = [
+        _tool_namespace(
+            t.get("name") or "",
+            t.get("description") or "",
+            t.get("inputSchema") or {},
+        )
+        for t in cached_tools
+        if t.get("name")
+    ]
+    if not server._tools:
+        return []
+    server._lazy_dormant = True
+
+    with _lock:
+        _servers[name] = server
+
+    registered = _register_server_tools(name, server, config)
+    server._registered_tool_names = list(registered)
+    logger.info(
+        "MCP server '%s': registered %d tool(s) DORMANT from schema cache "
+        "(lazy spawn — no child process until first call)",
+        name, len(registered),
+    )
+    return registered
+
+
+async def _cold_start_server(name: str, config: dict) -> MCPServerTask:
+    """Spawn + connect a dormant server inside a tool call (lazy start).
+
+    Cold-start failures surface as normal connection errors (the caller's
+    circuit breaker and error text apply) — never as a crash.
+    """
+    with _lock:
+        _server_connecting.add(name)
+    try:
+        server = await asyncio.wait_for(
+            _connect_server(name, config),
+            timeout=float(
+                config.get("cold_start_timeout", _DEFAULT_COLD_START_TIMEOUT)
+            ),
+        )
+        with _lock:
+            _server_connecting.discard(name)
+            _server_connect_errors.pop(name, None)
+            _servers[name] = server
+
+        registered = _register_server_tools(name, server, config)
+        server._registered_tool_names = list(registered)
+        logger.info(
+            "MCP server '%s': COLD START on demand — connected and "
+            "registered %d tool(s)",
+            name, len(registered),
+        )
+        return server
+    except BaseException:
+        with _lock:
+            _server_connecting.discard(name)
+        raise
+
+
+def _cold_start_sync(server_name: str, config: dict) -> Optional[MCPServerTask]:
+    """Sync wrapper: cold-start a dormant server on the MCP loop.
+
+    Returns the connected server, or None when the cold start failed (the
+    error is already logged by the connect machinery).
+    """
+    _ensure_mcp_loop()
+
+    async def _run() -> MCPServerTask:
+        return await _cold_start_server(server_name, config)
+
+    cold = float(config.get("cold_start_timeout", _DEFAULT_COLD_START_TIMEOUT) or 0)
+    try:
+        return _run_on_mcp_loop(_run, timeout=max(120.0, cold + 30.0))
+    except Exception as exc:
+        logger.warning(
+            "MCP server '%s': on-demand cold start failed: %s", server_name, exc
+        )
+        return None
+
+
 def _get_connected_server_for_call(server_name: str) -> Optional[MCPServerTask]:
-    """Return a connected server, lazily reconnecting recycled stdio state."""
+    """Return a connected server, lazily reconnecting recycled stdio state.
+
+    t_69238ce7: also cold-starts a DORMANT lazy server (registered from the
+    schema cache, never yet spawned). The cold start runs inside the call —
+    the tool's budget is not consumed by the spawn (cold_start_timeout is
+    charged separately, per-server config), so a slow first connect never
+    starves the actual RPC.
+    """
     with _lock:
         server = _servers.get(server_name)
-    if server is not None and server.session is None and server._is_recycled_stdio():
+    if server is None:
+        return None
+    if server.session is None and server._is_recycled_stdio():
         _request_lazy_reconnect(server_name, server)
         with _lock:
             server = _servers.get(server_name)
+        return server
+    # Dormant lazy server (registered from cache, never spawned): spawn +
+    # initialize on demand. Only when nothing else is already connecting —
+    # a concurrent cold start would duplicate the stdio child (#58862
+    # family).
+    if (
+        server.session is None
+        and server._task is None
+        and getattr(server, "_lazy_dormant", False)
+    ):
+        config = dict(server._config or {})
+        with _lock:
+            if server_name in _server_connecting:
+                return None  # another thread is cold-starting right now
+            _server_connecting.add(server_name)
+        try:
+            started = _cold_start_sync(server_name, config)
+        finally:
+            with _lock:
+                _server_connecting.discard(server_name)
+        if started is not None:
+            with _lock:
+                server = _servers.get(server_name) or started
+            return server
+        return None
     return server
 
 
@@ -5844,6 +6124,33 @@ def register_mcp_servers(servers: Dict[str, dict]) -> List[str]:
         logger.debug("No explicit MCP servers provided")
         return []
 
+    # Lazy spawn routing (t_69238ce7, default ON): a lazy server with a
+    # current schema-cache entry registers DORMANT — tools registered from
+    # the cache, no child process spawned. A lazy server with NO cache
+    # entry yet (first ever boot, or the command/args changed) must connect
+    # once to populate the cache; it goes down the normal discovery path.
+    dormant_registered: List[str] = []
+    with _lock:
+        already = set(_servers)
+    for _name, _cfg in list(servers.items()):
+        if not _parse_boolish(_cfg.get("enabled", True), default=True):
+            continue
+        if _name in already:
+            continue
+        lazy, idle_seconds, _cold = _get_lazy_flags(_cfg)
+        if not lazy:
+            continue
+        # Idle exit: reuse the existing stdio recycle machinery by mapping
+        # idle_exit_seconds onto idle_timeout_seconds (0 → disabled). The
+        # recycle path tears down the child process tree, keeps the tool
+        # registrations, and respawns on the next call — the exact "idle
+        # exit + dormant" behavior the brief requires, with no exemptions.
+        if idle_seconds is not None and "idle_timeout_seconds" not in _cfg:
+            _cfg["idle_timeout_seconds"] = idle_seconds
+        registered = _register_dormant_server(_name, _cfg)
+        if registered:
+            dormant_registered.extend(registered)
+
     # Only attempt servers that aren't already connected and are enabled
     # (enabled: false skips the server entirely without removing its config)
     with _lock:
@@ -5873,7 +6180,16 @@ def register_mcp_servers(servers: Dict[str, dict]) -> List[str]:
         stale_cached = [
             _servers[k]
             for k in servers
-            if k in _servers and getattr(_servers[k], "session", None) is None
+            if k in _servers
+            and getattr(_servers[k], "session", None) is None
+            # Dormant lazy servers (registered from the schema cache, never
+            # spawned) have no run task — nothing listens on their events.
+            # Their revival path is the on-demand cold start in
+            # _get_connected_server_for_call, not _signal_reconnect.
+            and not (
+                getattr(_servers[k], "_task", None) is None
+                and getattr(_servers[k], "_lazy_dormant", False)
+            )
         ]
         _server_connecting.update(new_servers)
         for srv_name in new_servers:
@@ -6238,6 +6554,25 @@ def get_mcp_status() -> List[dict]:
             if server._sampling:
                 entry["sampling"] = dict(server._sampling.metrics)
             result.append(entry)
+        elif server and server.session is None and (
+            # Dormant by design (t_69238ce7): registered from the schema
+            # cache and never spawned, OR idled out into the stdio recycle
+            # wait. Either way: no session, no child process, tools live,
+            # respawn on the next call — not a failure state.
+            getattr(server, "_lazy_dormant", False)
+            or server._is_recycled_stdio()
+        ):
+            # t_69238ce7: registered from the schema cache, deliberately NOT
+            # connected. Tools are live; the first call cold-starts the
+            # transport. Not a failure — render as its own state.
+            result.append({
+                "name": name,
+                "transport": transport,
+                "tools": len(server._registered_tool_names),
+                "connected": False,
+                "disabled": False,
+                "status": "dormant",
+            })
         elif not enabled:
             # A server with enabled: false is intentionally not connected — it is
             # disabled, not failed. Surface that distinction so consumers (banner,
