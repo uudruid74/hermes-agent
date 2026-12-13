@@ -260,3 +260,91 @@ class TestCacheWriteOnConnect:
         monkeypatch.setattr(mt, "_paginate_full_list", _paginate)
         asyncio.run(server._discover_tools())
         assert written.get("srv") == ["t1"]
+
+
+class TestDormantSessionSurface:
+    """Regression for t_a8e67cda: dormant-from-cache tools must reach the
+    SESSION tool surface, not just the process registry.
+
+    Proven in prod on 2992d27522: registry had the tool, but
+    get_tool_definitions excluded it because registry.get_definitions
+    drops every tool whose check_fn() is False — and the MCP check_fn
+    returned False for a dormant server (no session, no recycle reason).
+    The existing tests stayed green because they asserted
+    registry.get_all_tool_names() only.
+    """
+
+    def _register_dormant(self, config):
+        _write_cache("srv", config, [
+            {"name": "t1", "description": "d",
+             "inputSchema": {"type": "object", "properties": {}}},
+        ])
+        registered = mt._register_dormant_server("srv", config)
+        assert registered, "cache-present lazy server must register tools"
+        return registered
+
+    def test_dormant_check_fn_is_true(self, isolated):
+        """The predicate root cause: a dormant server's availability check
+        must report invocable (first call cold-starts it)."""
+        config = {"command": "npx", "args": ["-y", "fake-server"]}
+        registered = self._register_dormant(config)
+        check = mt._make_check_fn("srv")
+        assert check() is True
+
+    def test_dormant_tool_in_session_surface(self, isolated):
+        """The session surface (get_tool_definitions, the exact call the
+        tool_search bridge scopes to) must include dormant MCP tools."""
+        from model_tools import get_tool_definitions
+        config = {"command": "npx", "args": ["-y", "fake-server"]}
+        registered = self._register_dormant(config)
+        defs = get_tool_definitions(
+            enabled_toolsets=["mcp-srv"],
+            quiet_mode=True, skip_tool_search_assembly=True,
+        )
+        names = {d["function"]["name"] for d in defs}
+        assert set(registered) <= names
+
+    def test_scoped_bridge_catalog_includes_dormant(self, isolated):
+        """tool_search's scoped deferrable catalog — the gate that rejected
+        the prod tool_call with 'not available in this session' — must
+        include dormant tools."""
+        from tools import tool_search as ts
+        from model_tools import get_tool_definitions
+        config = {"command": "npx", "args": ["-y", "fake-server"]}
+        registered = self._register_dormant(config)
+        defs = get_tool_definitions(
+            enabled_toolsets=["mcp-srv"],
+            quiet_mode=True, skip_tool_search_assembly=True,
+        ) or []
+        scoped = ts.scoped_deferrable_names(defs)
+        assert set(registered) <= scoped
+
+    def test_all_servers_dormant_reach_session(self, isolated):
+        """The real next-restart scenario: EVERY server dormant from cache
+        at boot — all their tools must reach the session surface."""
+        from model_tools import get_tool_definitions
+        cfg_a = {"command": "npx", "args": ["-y", "fake-a"]}
+        cfg_b = {"command": "npx", "args": ["-y", "fake-b"]}
+        _write_cache("srva", cfg_a, [
+            {"name": "ta", "description": "d",
+             "inputSchema": {"type": "object", "properties": {}}},
+        ])
+        _write_cache("srvb", cfg_b, [
+            {"name": "tb", "description": "d",
+             "inputSchema": {"type": "object", "properties": {}}},
+        ])
+        reg_a = mt._register_dormant_server("srva", cfg_a)
+        reg_b = mt._register_dormant_server("srvb", cfg_b)
+        assert reg_a and reg_b
+        defs = get_tool_definitions(
+            enabled_toolsets=["mcp-srva", "mcp-srvb"],
+            quiet_mode=True, skip_tool_search_assembly=True,
+        )
+        names = {d["function"]["name"] for d in defs}
+        assert set(reg_a) | set(reg_b) <= names
+
+    def test_unconnected_server_still_unavailable(self, isolated):
+        """A server that was never registered (not even dormant) must stay
+        unavailable — the fix does not open the check for everything."""
+        check = mt._make_check_fn("ghost")
+        assert check() is False

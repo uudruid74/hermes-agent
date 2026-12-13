@@ -5460,15 +5460,28 @@ def _make_get_prompt_handler(server_name: str, tool_timeout: float):
 
 
 def _make_check_fn(server_name: str):
-    """Return a check function that verifies the MCP connection is alive."""
+    """Return a check function that verifies the MCP tool is invocable.
+
+    True when the server is connected (live session), was intentionally
+    recycled (respawns on next call), or is lazily dormant (registered
+    from the schema cache — the first call cold-starts the transport).
+    The dormant clause is what makes a dormant-from-cache server's tools
+    appear in the session tool surface: registry.get_definitions drops
+    every tool whose check_fn is False, and a dormant server has neither
+    a session nor a recycle reason. Without it, a gateway that boots with
+    a warm cache hides those tools from every session (#t_a8e67cda).
+    """
 
     def _check() -> bool:
         with _lock:
             server = _servers.get(server_name)
-        return (
-            server is not None
-            and (server.session is not None or server._is_recycled_stdio())
-        )
+        if server is None:
+            return False
+        if server.session is not None:
+            return True
+        if server._is_recycled_stdio():
+            return True
+        return bool(getattr(server, "_lazy_dormant", False))
 
     return _check
 
