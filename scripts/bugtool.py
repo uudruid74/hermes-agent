@@ -1574,6 +1574,102 @@ def cmd_update(args: argparse.Namespace) -> None:
     print(f"update appended: {path}")
 
 
+WIKILINK_RE = re.compile(r"\[\[([^\[\]\n]*)\]\]")
+BUG_LINK_RE = re.compile(r"\[\[bugs/[a-z]+/([^\]|#]+)")
+BUG_ROW_RE = re.compile(r"^\- \*\*\[\[bugs/[a-z]+/[^\]|#]+\]\]\*\*")
+
+
+def _vault_root() -> Path:
+    """The vault that owns PROJECTS_ROOT (`…/vault/wiki/Projects` -> `…/vault`)."""
+    return PROJECTS_ROOT.parent.parent
+
+
+def _bug_index_entry(bug_file: Path) -> str:
+    """The INDEX.md row for a bug file, using its frontmatter summary."""
+    sub = bug_file.parent.name
+    text = bug_file.read_text(encoding="utf-8")
+    match = re.search(r"^summary:\s*\"?(.*?)\"?\s*$", text, re.M)
+    summary = re.sub(r"\s+", " ", match.group(1) if match else "").strip()
+    link = f"[[bugs/{sub}/{bug_file.stem}]]"
+    return f"- **{link}** — {summary}" if summary else f"- **{link}**"
+
+
+def _rewrite_inbound_bug_links(slug: str, from_dir: str, to_dir: str) -> int:
+    """Retarget every `[[…bugs/<from_dir>/<slug>]]` link in the vault.
+
+    Returns the number of files touched. Only wikilink bodies are rewritten,
+    so prose that merely mentions the path is left as history.
+    """
+    old = f"bugs/{from_dir}/{slug}"
+    new = f"bugs/{to_dir}/{slug}"
+    root = _vault_root()
+    touched = 0
+    for path in root.rglob("*.md"):
+        if ".git" in path.parts:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if old not in text:
+            continue
+
+        def _retarget(match: re.Match[str]) -> str:
+            body = match.group(1)
+            return f"[[{body.replace(old, new)}]]" if old in body else match.group(0)
+
+        updated = WIKILINK_RE.sub(_retarget, text)
+        if updated != text:
+            path.write_text(updated, encoding="utf-8")
+            touched += 1
+    return touched
+
+
+def _refresh_bug_index(bugs_dir: Path, slug: str, add_row: Optional[str]) -> None:
+    """Drop `slug`'s row from bugs_dir/INDEX.md and optionally add a new one.
+
+    `_N files_` is reset to the number of bullet rows actually listed, which is
+    the only invariant the file can verify about itself.
+    """
+    index_path = bugs_dir / "INDEX.md"
+    if not index_path.exists():
+        return
+    lines = index_path.read_text(encoding="utf-8").split("\n")
+    lines = [
+        line for line in lines
+        if not (line.startswith("- **[[") and slug in line)
+    ]
+    if add_row:
+        rows = [i for i, line in enumerate(lines) if line.startswith("- **[[")]
+        position = rows[-1] + 1 if rows else len(lines)
+        for i in rows:
+            found = BUG_LINK_RE.search(lines[i])
+            if found and found.group(1) > slug:
+                position = i
+                break
+        lines.insert(position, add_row)
+    count = sum(1 for line in lines if line.startswith("- **[["))
+    text = re.sub(r"^_\d+ files_$", f"_{count} files_", "\n".join(lines), count=1, flags=re.M)
+    index_path.write_text(text, encoding="utf-8")
+
+
+def move_bug_file(path: Path, target: Path) -> None:
+    """Move a pending bug to resolved/ and keep the wiki consistent with the move.
+
+    The move alone is not enough: every inbound `[[…bugs/pending/<slug>]]`
+    link and the pending/resolved INDEX files must follow it, or each resolve
+    silently orphans the docs that reference the bug. Twelve dead links in the
+    2026-12-14 wiki audit traced to two such moves.
+    """
+    slug = path.stem
+    target.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(path, target)
+    add_row = _bug_index_entry(target)
+    _rewrite_inbound_bug_links(slug, path.parent.name, target.parent.name)
+    _refresh_bug_index(path.parent, slug, None)
+    _refresh_bug_index(target.parent, slug, add_row)
+
+
 def cmd_resolve(args: argparse.Namespace) -> None:
     path = bug_path(args.file)
     if path.parent.name != "pending":
@@ -1584,8 +1680,7 @@ def cmd_resolve(args: argparse.Namespace) -> None:
             die(f"resolved file already exists: {target}")
         text = replace_section(path.read_text(encoding="utf-8"), "Resolution", args.summary)
         path.write_text(text, encoding="utf-8")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(path, target)
+        move_bug_file(path, target)
     print(f"resolved: {target}")
 
 
@@ -1657,8 +1752,7 @@ def cmd_reconcile(args: argparse.Namespace) -> None:
                 if target.exists():
                     print(f"{path.name}: SKIPPED — resolved/ twin already exists")
                     continue
-                target.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(path, target)
+                move_bug_file(path, target)
             print(f"{path.name}: frontmatter says '{fm_status}' — moved to resolved/")
             moved += 1
         elif getattr(args, "force_resolve", False):
@@ -1671,8 +1765,7 @@ def cmd_reconcile(args: argparse.Namespace) -> None:
                 updated = replace_section(text, "Resolution", summary)
                 path.write_text(updated, encoding="utf-8")
                 _set_frontmatter_status(updated, "resolved", path)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(path, target)
+                move_bug_file(path, target)
             print(f"{path.name}: force-resolved → moved to resolved/")
             moved += 1
     print(f"reconcile complete: {moved} moved")
