@@ -1095,3 +1095,88 @@ def test_verdict_lines_structured_content_dict():
 
     assert lines[0] == "head"
     assert "error: boom" in lines
+
+
+# ---------------------------------------------------------------------------
+# Tweak 2 — absence labels in _outcome_of (t_a177c69e step 4)
+# ---------------------------------------------------------------------------
+
+
+def test_outcome_of_absence_phrases_classify_absent():
+    from agent.internal_compression_fallback import _outcome_of
+
+    for content, phrase in [
+        ("searched the tree\nno matches for pattern", "no matches"),
+        ("scan done\n0 matches found", "0 matches"),
+        ("cat: /tmp/x.txt: No such file or directory", "no such file"),
+        ("lookup complete\nitem not found in registry", "not found"),
+        ("command produced\nno output", "no output"),
+        ("parse finished\nempty result set", "empty result"),
+        ("index rebuilt\nzero results returned", "zero results"),
+    ]:
+        outcome_class, label = _outcome_of(content)
+
+        assert outcome_class == "absent", (content, outcome_class, label)
+        assert label == phrase, (content, label)
+
+
+def test_outcome_of_absence_is_case_insensitive():
+    from agent.internal_compression_fallback import _outcome_of
+
+    for content in [
+        "NO MATCHES anywhere",
+        "No Such File or directory",
+        "NOT FOUND",
+    ]:
+        outcome_class, label = _outcome_of(content)
+
+        assert outcome_class == "absent", (content, outcome_class, label)
+        assert label == label.lower(), "label is the matched phrase, lowercased"
+
+
+def test_outcome_of_json_error_dict_keeps_tail_and_120_cap():
+    from agent.internal_compression_fallback import _outcome_of
+
+    path = "/home/ekl/some/deeply/nested/path/that/exceeds/the/old/40-char/cut/file.txt"
+    content = json.dumps({"error": f"permission denied opening {path}"})
+
+    outcome_class, label = _outcome_of(content)
+
+    assert outcome_class == "error"
+    assert label.endswith("file.txt"), f"tail (the path) must survive: {label}"
+    assert len(label) <= len("error: ") + 121  # 120-char cap + ellipsis
+    assert "permission denied opening" not in label or len(label) <= 127
+
+
+def test_outcome_of_exit_code_and_success_branches_unchanged():
+    from agent.internal_compression_fallback import _outcome_of
+
+    assert _outcome_of(json.dumps({"exit_code": 0})) == ("ok", "exit 0")
+    assert _outcome_of(json.dumps({"exit_code": 3})) == ("error", "exit 3")
+    assert _outcome_of(json.dumps({"success": True})) == ("ok", "ok")
+    assert _outcome_of(json.dumps({"success": False})) == ("error", "failed")
+
+
+def test_outcome_of_unknown_text_stays_ok_ok():
+    from agent.internal_compression_fallback import _outcome_of
+
+    assert _outcome_of("everything went fine, 48 passed in 2s") == ("ok", "ok")
+
+
+def test_outcome_of_empty_content_keeps_void():
+    from agent.internal_compression_fallback import _outcome_of
+
+    assert _outcome_of("") == ("void", "no result")
+    assert _outcome_of(None) == ("void", "no result")
+
+
+def test_outcome_of_absence_from_row_622678_shape():
+    """The audit's live row: a grep absence rendered '— ok' before this tweak."""
+    from agent.internal_compression_fallback import _outcome_of
+
+    content = "grep: pattern 'board_topic:' matched nothing\nno matches in 12 files"
+
+    outcome_class, label = _outcome_of(content)
+
+    assert outcome_class == "absent"
+    assert label == "no matches"

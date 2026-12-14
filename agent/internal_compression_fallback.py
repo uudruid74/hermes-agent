@@ -3437,6 +3437,28 @@ def _tool_target(args: dict[str, Any]) -> str:
     return max(candidates, key=len) if candidates else ""
 
 
+# t_a177c69e tweak 2 (constraint d): negative-finding phrases — the vcc
+# ``_NOT_AN_ERROR`` class (projector.py:270-273). Case-insensitive; the
+# matched phrase itself becomes the outcome label (never ``ok``).
+_ABSENCE_RE = re.compile(
+    r"no matches|0 matches|no such file|not found|no output|"
+    r"empty result|zero results",
+    re.IGNORECASE,
+)
+
+
+def _tail_clip(text: str, cap: int = 120) -> str:
+    """Keep the TAIL of ``text`` within ``cap`` chars (the informative end).
+
+    Same rule as non-command target displays (t_e4812748 bug 3): for paths
+    and prose the informative end is the tail — the filename survives.
+    """
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) <= cap:
+        return text
+    return "…" + text[-cap:]
+
+
 def _outcome_of(content: Any) -> tuple[str, str]:
     """(outcome-class, label) from a tool result row's content.
 
@@ -3444,6 +3466,16 @@ def _outcome_of(content: Any) -> tuple[str, str]:
     the RAW content — a decoded dict's ``exit_code`` never reaches
     ``_content_text`` (only string fields do), so extracting from the text
     form alone would lose the outcome of exactly the rows gate (c) opened.
+
+    t_a177c69e tweak 2 (constraint d / vcc ``_NOT_AN_ERROR``): a non-empty
+    non-JSON result no longer collapses to ``("ok", "ok")`` when it states a
+    NEGATIVE finding — ``no matches`` / ``no such file`` / ``0 results`` …
+    classify as class ``absent`` with the matched phrase as label.  "A search
+    that found nothing is a fact the next model can't easily get back"
+    (vcc projector.py:339-342); rendering it ``— ok`` erased the finding
+    (audit row 622678).  Error labels keep the TAIL of the text (the path —
+    the informative end, same rule as non-command target displays) instead
+    of the head, capped at 120 chars.
     """
     data: dict[str, Any] | None = content if isinstance(content, dict) else None
     if data is None and isinstance(content, str):
@@ -3459,9 +3491,9 @@ def _outcome_of(content: Any) -> tuple[str, str]:
             return ("ok" if exit_code == 0 else "error"), f"exit {exit_code}"
         error = data.get("error")
         if isinstance(error, str) and error.strip():
-            return "error", f"error: {error.strip()[:40]}"
+            return "error", f"error: {_tail_clip(error.strip())}"
         if error:
-            return "error", f"error: {str(error)[:40]}"
+            return "error", f"error: {_tail_clip(str(error))}"
         if isinstance(data.get("success"), bool):
             ok = bool(data["success"])
             return ("ok" if ok else "error"), ("ok" if ok else "failed")
@@ -3470,6 +3502,9 @@ def _outcome_of(content: Any) -> tuple[str, str]:
     if exit_code is not None:
         return ("ok" if exit_code == 0 else "error"), f"exit {exit_code}"
     if text.strip():
+        absence = _ABSENCE_RE.search(text)
+        if absence:
+            return "absent", absence.group(0).lower()
         return "ok", "ok"
     return "void", "no result"
 
