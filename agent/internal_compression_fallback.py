@@ -4479,8 +4479,13 @@ def build_internal_fallback(
         selection_telemetry=selection_telemetry,
         tool_boost=True,
     )
-    # Same gate as the plan path: only the verbatim tail counts as a repeat
-    # source.  Notes are exempt (they route separately below).
+    # Repeat-source semantics match the plan path (only the verbatim tail
+    # counts), but the accept gate does NOT: this gate keeps the
+    # ``unit.is_note`` arm the plan gate lacks — the is_note accept asymmetry,
+    # HELD per Evan 2026-12-13 ("leave it for now — not used").  Latent: the
+    # plan path never synthesizes is_note units, so nothing drops today.
+    # Cross-ref the hold note at the plan accept gate.
+    # Notes are exempt here (they route separately below).
     # _content_text, not a raw join: multimodal messages carry `content` as a
     # list of parts, and a raw join raises TypeError mid-compression.
     outside_tiers = [
