@@ -20,6 +20,7 @@ and Pass 0 folds runs of them into adjacent assistant turns.
 from __future__ import annotations
 
 import json
+from itertools import chain
 
 from agent.agent_runtime_helpers import repair_message_sequence
 from agent.internal_compression_fallback import (
@@ -290,3 +291,108 @@ class TestConfigComment:
         window = " ".join(source[idx : idx + 600].replace("#", " ").split())
         assert "N visible turns" in window or "visible turns bound the tail" in window
         assert "tool-call pairs" in window or "tool pairs" in window
+
+
+# ---------------------------------------------------------------------------
+# t_a177c69e tweak 1b — collapsed pairs carry their result's verdict excerpt
+# inside the SAME digest unit (constraint a: the pair is never separately
+# ranked; constraint d: absence signatures ride the digest)
+# ---------------------------------------------------------------------------
+
+
+class TestVerdictExcerptCarry:
+    def test_collapsed_error_pair_carries_verdict_excerpt(self):
+        rows = [
+            _visible_turn(0)[0],
+            _tool_pair(0)[0],
+            {
+                "role": "tool",
+                "tool_call_id": "call_0",
+                "content": "Traceback (most recent call last):\n  File \"x.py\"\n"
+                "error: module not found\n" + ("filler " * 200),
+            },
+            *chain.from_iterable(_tool_pair(i) for i in range(1, 5)),
+        ]
+        new_rows, _ = collapse_tail_tool_pairs(rows, keep_pairs=1)
+        digests = [r["content"] for r in new_rows if is_trail_digest_message(r)]
+        assert len(digests) == 4, "5 pairs, keep 1 → 4 collapsed"
+        content = next(d for d in digests if "run step 0" in d)
+        # "[TOOL]: " prefix stays at position 0 (is_trail_digest_message
+        # semantics); the excerpt rides UNDER the trail line in the same unit.
+        assert content.startswith("[TOOL]: ")
+        lines = content.split("\n")
+        assert len(lines) >= 2, "excerpt must ride under the trail line"
+        assert "error" in lines[1] or "Traceback" in lines[1]
+    def test_collapsed_absence_pair_carries_no_such_file(self):
+        rows = [
+            _visible_turn(0)[0],
+            _tool_pair(0)[0],
+            {
+                "role": "tool",
+                "tool_call_id": "call_0",
+                "content": "cat: /tmp/missing.txt: No such file or directory",
+            },
+            *chain.from_iterable(_tool_pair(i) for i in range(1, 5)),
+        ]
+        new_rows, _ = collapse_tail_tool_pairs(rows, keep_pairs=1)
+        digests = [r["content"] for r in new_rows if is_trail_digest_message(r)]
+        assert len(digests) == 4, "5 pairs, keep 1 → 4 collapsed"
+        digest = next(d for d in digests if "run step 0" in d)
+        assert "no such file" in digest.lower(), (
+            "constraint (d): absence results must not be dropped by tool compression"
+        )
+
+    def test_healthy_pair_digest_stays_one_line(self):
+        """Plain exit-0 results carry no excerpt — one-line digest unchanged."""
+        rows = [
+            _visible_turn(0)[0],
+            *_tool_pair(0),
+            *chain.from_iterable(_tool_pair(i) for i in range(1, 5)),
+        ]
+        new_rows, _ = collapse_tail_tool_pairs(rows, keep_pairs=1)
+        digests = [r["content"] for r in new_rows if is_trail_digest_message(r)]
+        assert len(digests) == 4, "5 pairs, keep 1 → 4 collapsed"
+        assert all("\n" not in d for d in digests), (
+            "healthy pairs keep the one-line format — no excerpt on plain results"
+        )
+
+    def test_excerpt_capped_at_200_chars_plain_600_error_class(self):
+        plain_rows = [
+            _visible_turn(0)[0],
+            _tool_pair(0)[0],
+            {
+                "role": "tool",
+                "tool_call_id": "call_0",
+                "content": "ok\nfailed: " + "y" * 800,
+            },
+            *chain.from_iterable(_tool_pair(i) for i in range(1, 5)),
+        ]
+        new_rows, _ = collapse_tail_tool_pairs(plain_rows, keep_pairs=1)
+        digest = [r["content"] for r in new_rows if is_trail_digest_message(r)][0]
+        excerpt = digest.split("\n", 1)[1]
+        assert excerpt.startswith("    ↳ ")
+        assert len(excerpt) <= 200 + len("    ↳ ") + 1  # cap + prefix + ellipsis
+
+        error_rows = [
+            _visible_turn(0)[0],
+            _tool_pair(0)[0],
+            {
+                "role": "tool",
+                "tool_call_id": "call_0",
+                "content": json.dumps(
+                    {"exit_code": 1, "output": "error: " + "z" * 800}
+                ),
+            },
+            *chain.from_iterable(_tool_pair(i) for i in range(1, 5)),
+        ]
+        new_rows, _ = collapse_tail_tool_pairs(error_rows, keep_pairs=1)
+        digest = [r["content"] for r in new_rows if is_trail_digest_message(r)][0]
+        excerpt = digest.split("\n", 1)[1]
+        assert len(excerpt) <= 600 + len("    ↳ ") + 1  # error-class cap
+
+    def test_light_session_invariant_still_byte_identical(self):
+        """Fewer pairs than keep_pairs → byte-identical output (line 1247)."""
+        rows = _ornith_shape(n_visible=4, n_pairs=3)
+        new_rows, collapsed = collapse_tail_tool_pairs(rows, keep_pairs=8)
+        assert new_rows == rows, "light sessions must be byte-identical"
+        assert collapsed == []

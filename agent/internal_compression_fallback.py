@@ -1569,6 +1569,43 @@ def _verdict_lines(content: Any, max_lines: int = 2) -> list[str]:
     return picked
 
 
+# Excerpt budgets for the collapsed-pair digest line (t_a177c69e tweak 1b,
+# vcc projector.py:53-63 asymmetric budgets adapted: plain results 200 chars,
+# error-class 600).  Two lines max per the step-3 spec.
+_EXCERPT_MAX_LINES = 2
+_EXCERPT_MAX_CHARS = 200
+_EXCERPT_ERROR_MAX_CHARS = 600
+
+
+def _verdict_excerpt(content: Any, outcome_class: str) -> str:
+    """The verdict-bearing excerpt a collapsed pair's digest line carries.
+
+    Only verdict/unit-bearing lines ride the digest (the widened regex and
+    unit lines) — a plain lone first line carries nothing, so digests for
+    healthy calls stay byte-identical to the pre-tweak one-line format and
+    the trail budget is not spent re-stating result heads.  Absence
+    signatures (``no such file`` / ``0 results``) and unit lines
+    (``48 passed``) are exactly what the audit measured being dropped.
+    """
+    lines = _verdict_lines(content, max_lines=_EXCERPT_MAX_LINES)
+    carry = [
+        line
+        for line in lines
+        if _VERDICT_WORD_RE.search(line) or _UNIT_LINE_RE.search(line)
+    ]
+    if not carry:
+        return ""
+    cap = (
+        _EXCERPT_ERROR_MAX_CHARS
+        if outcome_class == "error"
+        else _EXCERPT_MAX_CHARS
+    )
+    text = "\n".join(carry[:_EXCERPT_MAX_LINES])
+    if len(text) > cap:
+        text = text[:cap].rstrip() + "…"
+    return text
+
+
 def _render_exit_tombstone(command: str, exit_code: int) -> str:
     """Sibling ``[exit …]`` line, using terminal_tool's semantics where known."""
     if exit_code == 0:
@@ -3247,6 +3284,11 @@ class _TrailOccurrence:
     t_first: float | None
     t_second: float | None
     row_id: int | None = None  # session row id of the outcome row ([#xx] handle)
+    # t_a177c69e tweak 1b: the capped verdict excerpt of the result half —
+    # captured at scan time (input-local, constraint b) so BOTH digest
+    # consumers (in-place tail collapse and the trail ledger) carry it and
+    # the 83/17 command/result imbalance stops discarding the result body.
+    excerpt: str = ""
 
 
 @dataclass(frozen=True)
@@ -3533,7 +3575,9 @@ def _tool_trail_scan(
             if entry is None:
                 continue
             fn_name, target, display, call_ts = entry
-            outcome_class, outcome = _outcome_of(message.get("content"))
+            result_content = message.get("content")
+            outcome_class, outcome = _outcome_of(result_content)
+            excerpt = _verdict_excerpt(result_content, outcome_class)
             if not display:
                 # Empty call arguments (the corrupted-args sanitizer and the
                 # re-persisted stub copies both leave ``"{}"``): recover the
@@ -3555,6 +3599,7 @@ def _tool_trail_scan(
                     t_first=call_ts if call_ts is not None else ts,
                     t_second=ts,
                     row_id=_row_id_of(message),
+                    excerpt=excerpt,
                 )
             )
     return occurrences
@@ -3593,20 +3638,38 @@ def _tool_trail_lines(occurrences: list[_TrailOccurrence]) -> list[_TrailLine]:
             # outcome labels (``exit 1→exit 0``), never a second clock.
             key = f"{_trail_identity(tool, display)} — {labels}"
             text = f"[TOOL]: {key}"
+            # t_a177c69e tweak 1b: the pair's result verdict excerpt rides
+            # UNDER the trail line, inside the SAME unit (constraint a — the
+            # pair is never separately ranked).  Dedup keys stay excerpt-free
+            # (``_carried_trail_keys``/``_manifest_line_key`` parse the key
+            # line only), so the convergence guard is unaffected.  The whole
+            # rendered text (line + excerpt) counts via ``token_count`` —
+            # cost lands inside the existing trail budget, no new config.
+            first = fused[0]
+            excerpt = next(
+                (occ.excerpt for occ in fused if occ.excerpt), ""
+            )
+            if excerpt:
+                excerpt_prefix = "    ↳ "
+                excerpt_body = excerpt.replace("\n", f"\n{excerpt_prefix}")
+                text = f"{text}\n{excerpt_prefix}{excerpt_body}"
             lines.append(
                 _TrailLine(
                     text=text,
                     key=key,
-                    order=fused[0].order,
+                    order=first.order,
                     token_count=estimate_tokens_rough(text),
-                    salience=_trail_salience(text),
-                    row_id=fused[0].row_id,
+                    # Salience scores the KEY line only — excerpt text must
+                    # not reorder selection (the rank stays the pre-tweak
+                    # order; excerpts add cost, not preference).
+                    salience=_trail_salience(f"[TOOL]: {key}"),
+                    row_id=first.row_id,
                     # t_e4812748 bug 4: the handle names fused[0]'s outcome
                     # row, so the clock is that row's own (t_second) and never
                     # another row's — a missing clock renders no clock at all
                     # rather than the pair's call-side one (the old t_first
                     # fallback printed a different row's time beside [#N]).
-                    stamp=fused[0].t_second,
+                    stamp=first.t_second,
                 )
             )
     return lines
@@ -3709,11 +3772,17 @@ def _render_unit(unit: "_Unit | _TrailLine") -> str:
     ``[#xx]`` is the session row id (``session_search(around_message_id=xx)``
     opens the row); the clock is the row's own timestamp, never the compaction
     clock.  Role tags already live in ``unit.text`` (``[ROLE]: `` prefixes).
-    Units without a source row (notes, fixtures) render plain.
+    Units without a source row (notes, fixtures) render plain.  Multi-line
+    units (t_a177c69e trail excerpts) carry the stamp on their FIRST line —
+    the key line the handle and clock describe — not after the excerpt.
     """
     handle = f"[#{unit.row_id}] " if unit.row_id is not None else ""
     stamp = f" ({_trail_ts(unit.stamp)})" if unit.stamp is not None else ""
-    return f"{handle}{unit.text}{stamp}"
+    text = unit.text
+    if stamp and "\n" in text:
+        first, *rest = text.split("\n")
+        return f"{handle}{first}{stamp}\n" + "\n".join(rest)
+    return f"{handle}{text}{stamp}"
 
 
 def _tool_trail_block(lines: list[_TrailLine]) -> str:
