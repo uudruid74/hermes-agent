@@ -1110,6 +1110,55 @@ def _heap_repeat_covered(
     return False
 
 
+def _has_verdict_lines(text: str) -> bool:
+    """True when a unit carries a verdict/absence/unit-bearing line.
+
+    t_a177c69e tweak 3 (constraint d / decile-7 loss): the heap repeat gate
+    drops a candidate whose content words are >=80% covered by the verbatim
+    tail — but boundary-proximate units restate the tail's *context*, not
+    its verdict.  A unit carrying a verdict line (the llmslim
+    ``_IMPORTANT_LINE`` class, recon focus.py:784-788, widened with the
+    absence signatures and unit lines) is exempt like ``is_marker``: at the
+    compression boundary "48 passed" or "no such file" is the finding, and
+    the repeat gate measured 43% loss in decile 7 for exactly these.
+
+    NOT an immortal lane (constraint e): a kept unit decays the normal way
+    — next cycle the tail has moved, the tier tokens change, and the verdict
+    line itself is fixed-size (one line of the unit's text).
+    """
+    return any(
+        _VERDICT_WORD_RE.search(line) or _UNIT_LINE_RE.search(line)
+        for line in text.splitlines()
+    )
+
+
+# Pair-safe tail cut (t_a177c69e tweak 3, lcm fresh_tail.py:31-49
+# ``_assistant_group_start``): the last-resort tail shrink must never open
+# the verbatim region on a tool result row — its assistant tool_calls row
+# would sit in the summary, orphaning the pair ("Tool-call integrity takes
+# precedence over both limits", fresh_tail.py:52-64).  A cut that lands on a
+# result row retreats UP the transcript to the pair's opening assistant row;
+# the tail may exceed the target by the pair's size to keep it whole.
+def _pair_safe_tail_start(messages: list[dict[str, Any]], start: int) -> int:
+    if start <= 0 or start >= len(messages):
+        return start
+    if messages[start].get("role") != "tool":
+        return start
+    cid = str(messages[start].get("tool_call_id") or "")
+    probe = start
+    while probe > 0:
+        probe -= 1
+        row = messages[probe]
+        if row.get("role") == "assistant" and row.get("tool_calls"):
+            for call in row.get("tool_calls") or []:
+                if not isinstance(call, dict):
+                    continue
+                call_id = str(call.get("id") or call.get("call_id") or "")
+                if call_id and call_id == cid:
+                    return probe
+    return start
+
+
 def _split_oversized_unit(text: str) -> list[str]:
     """Split text at word boundaries, marking artificial continuations."""
     chunks: list[str] = []
@@ -2059,12 +2108,27 @@ def _fit_tail_start(
     # ``head_count`` bounds the region we may consume: everything before it
     # is the protected head.
     limit = max(head_count, total - 1)
+    tried_call_rows: set[int] = set()
     while start <= limit:
-        # Never begin the verbatim region on a bare tool result — its
-        # assistant tool-call row would be dropped, orphaning the pair and
-        # making the transcript invalid for the provider.
-        while start < limit and messages[start].get("role") == "tool":
+        # t_a177c69e tweak 3 (lcm fresh_tail.py:31-64 rule): a cut that lands
+        # on a tool result row severs the pair — the call row would ride the
+        # summary while the result stays verbatim. Retreat UP the transcript
+        # to the pair's opening assistant tool_calls row so BOTH rows ride
+        # verbatim ("tool-call integrity takes precedence over both limits" —
+        # the tail may exceed the target by the pair's size). Retreats are
+        # per-pair once: if the pair head was already proven too heavy, step
+        # over the result row (the old behavior) — the boundary then sits
+        # after the pair, which is summarized whole, never severed. A pair
+        # head inside the protected head is left alone (the head region is
+        # not this function's to move).
+        if messages[start].get("role") == "tool":
+            pair_start = _pair_safe_tail_start(messages, start)
+            if head_count <= pair_start < start and pair_start not in tried_call_rows:
+                tried_call_rows.add(pair_start)
+                start = pair_start
+                continue
             start += 1
+            continue
         if _fits(messages, head_count, start, summary, target_tokens):
             return start
         if start == limit:
@@ -2776,7 +2840,13 @@ def _add_plan_lexrank_area(
         initial=summary,
         render=lambda chosen: _with_lexrank_section(summary, chosen, protected, extras),
         fits=lambda text: _fits(messages, head_count, tail_start, text, target_tokens),
+        # t_a177c69e tweak 3: verdict-bearing units are exempt like markers —
+        # the repeat gate was eating boundary-proximate findings (decile-7
+        # loss 43%). The is_note accept asymmetry (this gate lacks the
+        # ``unit.is_note`` arm the planless gate has) is held for Evan's
+        # explicit word — do NOT add it here.
         accept=lambda unit: unit.is_marker
+        or _has_verdict_lines(unit.text)
         or not _heap_repeat_covered(unit.text, outside_tiers),
     )
     if selection_telemetry is not None:
@@ -4427,8 +4497,10 @@ def build_internal_fallback(
         initial=_lexrank_summary([], protected, extras),
         render=lambda chosen: _lexrank_summary(chosen, protected, extras),
         fits=lambda text: _fits(messages, head_count, tail_start, text, target_tokens),
+        # t_a177c69e tweak 3: verdict exemption, same as the plan path.
         accept=lambda unit: unit.is_note
         or unit.is_marker
+        or _has_verdict_lines(unit.text)
         or not _heap_repeat_covered(unit.text, outside_tiers),
     )
     # Guaranteed-seat emission (planless branch, §11 part 2): the markers'
