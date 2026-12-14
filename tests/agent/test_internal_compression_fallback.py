@@ -12,6 +12,7 @@ from agent.internal_compression_fallback import (
     _lexrank,
     _session_notes,
     _tfidf_vectors,
+    _verdict_lines,
     build_internal_fallback,
 )
 
@@ -1003,3 +1004,94 @@ def test_compressor_passes_reference_only_on_step_change_trigger(monkeypatch):
         upcoming_step_context=reference,
     )
     assert received["upcoming_step_context"] == ""
+
+
+# ---------------------------------------------------------------------------
+# Tweak 1a — _verdict_lines (t_a177c69e step 2)
+# ---------------------------------------------------------------------------
+
+
+def test_verdict_lines_keeps_first_line_and_verdict_lines():
+    content = "Processing batch...\nTraceback (most recent call last):\n"
+    content += "  File \"x.py\", line 1\nerror: bad input\nDone."
+
+    lines = _verdict_lines(content, max_lines=2)
+
+    assert lines[0] == "Processing batch..."
+    assert "Traceback (most recent call last):" in lines
+    assert "error: bad input" in lines
+    assert len(lines) == 3  # first line + max_lines verdict lines
+
+
+def test_verdict_lines_first_line_is_always_kept_even_when_plain():
+    content = "plain output\nsecond plain line\nerror: third line"
+
+    lines = _verdict_lines(content, max_lines=2)
+
+    assert lines == ["plain output", "error: third line"]
+
+
+def test_verdict_lines_empty_content_returns_empty():
+    assert _verdict_lines("") == []
+    assert _verdict_lines(None) == []
+    assert _verdict_lines("\n\n   \n") == []
+
+
+def test_verdict_lines_widened_absence_signatures_fire():
+    for content, needle in [
+        ("search done\nno matches found", "no matches"),
+        ("head\nno such file or directory", "no such file"),
+        ("head\n0 results returned", "0 results"),
+        ("head\nno output produced", "no output"),
+        ("head\n0 matches for pattern", "0 matches"),
+    ]:
+        lines = _verdict_lines(content, max_lines=2)
+        assert lines[0] == content.splitlines()[0]
+        assert any(needle in line for line in lines[1:]), (content, lines)
+
+
+def test_verdict_lines_exit_code_nonzero():
+    content = "running\nexit code 2 logged"
+
+    lines = _verdict_lines(content, max_lines=2)
+
+    assert "exit code 2 logged" in lines
+
+
+def test_verdict_lines_unit_bearing_numbers():
+    content = "summary\n48 passed in 2s\n12 files changed\ntotal 100 lines"
+
+    lines = _verdict_lines(content, max_lines=2)
+
+    assert "48 passed in 2s" in lines
+    assert "12 files changed" in lines
+    assert "total 100 lines" not in lines  # no unit word → not unit-bearing
+
+
+def test_verdict_lines_max_lines_bounds_verdict_picks():
+    content = "head\nerror one\nwarning two\nfailed three"
+
+    lines = _verdict_lines(content, max_lines=2)
+
+    assert lines == ["head", "error one", "warning two"]
+
+
+def test_verdict_lines_zero_max_lines_returns_only_first():
+    content = "head\nerror one"
+
+    assert _verdict_lines(content, max_lines=0) == ["head"]
+
+
+def test_verdict_lines_deterministic_across_calls():
+    content = "out\nerror a\n12 rows\nwarning b\n5 tokens"
+
+    assert _verdict_lines(content) == _verdict_lines(content)
+
+
+def test_verdict_lines_structured_content_dict():
+    content = {"output": "head\nerror: boom", "result": "second"}
+
+    lines = _verdict_lines(content, max_lines=2)
+
+    assert lines[0] == "head"
+    assert "error: boom" in lines

@@ -1515,6 +1515,60 @@ def _parse_exit_code(content: str) -> int | None:
     return None
 
 
+# Verdict-line extraction (t_a177c69e tweak 1a — constraint (c) root cause:
+# ``_message_units`` skips tool results entirely and only
+# ``_terminal_marker_units`` extracted anything, solely for echo === marker
+# commands, so verdict lines never survived tool-result compression).
+#
+# Provenance: llmslim upstream ``_IMPORTANT_LINE`` (focus.py:784-788:
+# error|exception|traceback|failed|assert|warning|fatal|panic|denied|
+# not found|undefined|segfault|timeout|exit code [1-9]) WIDENED with the
+# absence/empty-result signatures our audit showed being dropped
+# (no matches|no such file|no output|0 matches|0 results — constraint (d)),
+# plus unit-bearing number lines (a digit adjacent to a unit word), which
+# upstream has no counterpart for (recon: section 3).
+_VERDICT_WORD_RE = re.compile(
+    r"\b(?:error|exception|traceback|failed|assert|warning|fatal|panic|denied|"
+    r"not found|undefined|segfault|timeout)\b"
+    r"|\bexit code\s*[1-9]\b"
+    r"|\bno matches\b|\bno such file\b|\bno output\b|\b0 matches\b|\b0 results\b",
+    re.IGNORECASE,
+)
+_UNIT_LINE_RE = re.compile(
+    r"\d\s*(?:tools?|requests?|rows?|files?|tokens?|passed|failed)\b"
+    r"|\b(?:tools?|requests?|rows?|files?|tokens?|passed|failed)\b\s*\d",
+    re.IGNORECASE,
+)
+
+
+def _verdict_lines(content: Any, max_lines: int = 2) -> list[str]:
+    """The verdict-bearing lines of a tool result (deterministic, input-local).
+
+    Keeps (1) the first non-empty line and (2) up to ``max_lines`` further
+    lines matching the widened verdict regex or carrying a unit-bearing
+    number (``48 passed``, ``12 files``, ``0 results``).  Constraint (b):
+    no future oracle — the scan is over this content only.  Constraint (d):
+    absence signatures (``no such file`` / ``no matches`` / ``0 results``)
+    are verdict-bearing and therefore extracted, never invisible.
+    """
+    lines = [
+        stripped
+        for stripped in (line.strip() for line in _content_text(content).splitlines())
+        if stripped
+    ]
+    if not lines:
+        return []
+    picked = [lines[0]]
+    budget = max(0, max_lines)
+    for line in lines[1:]:
+        if budget <= 0:
+            break
+        if _VERDICT_WORD_RE.search(line) or _UNIT_LINE_RE.search(line):
+            picked.append(line)
+            budget -= 1
+    return picked
+
+
 def _render_exit_tombstone(command: str, exit_code: int) -> str:
     """Sibling ``[exit …]`` line, using terminal_tool's semantics where known."""
     if exit_code == 0:
