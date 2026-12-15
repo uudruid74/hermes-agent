@@ -88,6 +88,83 @@ def test_positional_tests_arg_is_banned(monkeypatch, tmp_path):
         _assert_ban(calls)
 
 
+# ── neo's cases a–f (2026-12-15): the loophole he actually ran through ──
+# `pytest tests/agent/ tests/run_agent/` (~5k collected, under the 10k
+# backstop) sailed through the pre-2026-12-15 shape ban because only the
+# tests ROOT was shape-banned. These pin the "files, never trees" rule.
+
+
+def test_single_suite_dir_is_banned(monkeypatch, tmp_path):
+    """(a) `pytest tests/agent/` alone — one suite dir, dies like the root."""
+    root = tmp_path / "tests"
+    (root / "agent").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    calls = _capture(monkeypatch)
+    _guard_full_suite_invocation(["tests/agent/"], root)
+    _assert_ban(calls)
+
+
+def test_two_subdirs_combo_is_banned(monkeypatch, tmp_path):
+    """(b) neo's exact invocation shape: two suite dirs, each under the
+    count backstop — must die on shape, before collection."""
+    root = tmp_path / "tests"
+    (root / "agent").mkdir(parents=True)
+    (root / "run_agent").mkdir()
+    monkeypatch.chdir(tmp_path)
+    calls = _capture(monkeypatch)
+    _guard_full_suite_invocation(["tests/agent/", "tests/run_agent/"], root)
+    _assert_ban(calls)
+
+
+def test_file_passes_through(monkeypatch, tmp_path):
+    """(c) explicit test file — the only collection shape that runs."""
+    root = tmp_path / "tests"
+    (root / "agent").mkdir(parents=True)
+    (root / "agent" / "test_x.py").touch()
+    monkeypatch.chdir(tmp_path)
+    calls = _capture(monkeypatch)
+    _guard_full_suite_invocation(["tests/agent/test_x.py"], root)
+    assert "exit" not in calls
+    assert not calls.get("written")
+
+
+def test_file_with_node_id_passes_through(monkeypatch, tmp_path):
+    """(d) `file::node` selectors are still a file path — pass."""
+    root = tmp_path / "tests"
+    (root / "agent").mkdir(parents=True)
+    (root / "agent" / "test_x.py").touch()
+    monkeypatch.chdir(tmp_path)
+    calls = _capture(monkeypatch)
+    _guard_full_suite_invocation(
+        ["tests/agent/test_x.py::test_ban_guard_closes_subdir_seam"], root
+    )
+    assert "exit" not in calls
+    assert not calls.get("written")
+
+
+def test_nested_suite_dir_is_banned(monkeypatch, tmp_path):
+    """(e) nested dir under a suite — `tests/agent/lsp` — dies; the rule is
+    directory ⇒ die, so no depth re-opens the seam."""
+    root = tmp_path / "tests"
+    (root / "agent" / "lsp").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    calls = _capture(monkeypatch)
+    _guard_full_suite_invocation(["tests/agent/lsp"], root)
+    _assert_ban(calls)
+
+
+def test_no_env_override_for_dir_shapes(monkeypatch, tmp_path):
+    """(f) the shape ban never consults the environment — same contract as
+    the count backstop (no escape hatch, Evan 2026-12-04)."""
+    root = tmp_path / "tests"
+    (root / "agent").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HERMES_ALLOW_FULL_SUITE", "1")
+    calls = _capture(monkeypatch)
+    _guard_full_suite_invocation(["tests/agent/"], root)
+    _assert_ban(calls)
+
+
 def test_positional_absolute_tests_arg_is_banned(monkeypatch, tmp_path):
     root = tmp_path / "tests"
     root.mkdir()
