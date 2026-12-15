@@ -44,6 +44,7 @@ worker() {
   runpid=$!
   start=$(date +%s)
   last_report=$start
+  lastlines=0
 
   if [ -n "$profile" ]; then
     hermes send -t "$profile" \
@@ -57,9 +58,16 @@ worker() {
       last_report=$now
       elapsed=$((now - start))
       lastline=$(tail -n1 "$out" 2>/dev/null | cut -c1-400)
+      # Line count + delta since the previous heartbeat. A stuck script keeps
+      # the same last line AND a +0 delta; a churning one keeps the same last
+      # line but a growing delta. Elapsed/last-line alone can't tell those apart.
+      curlines=$(wc -l <"$out" 2>/dev/null || echo 0)
+      curlines=${curlines//[!0-9]/}
+      delta=$((curlines - lastlines))
+      lastlines=$curlines
       if [ -n "$profile" ]; then
         hermes send -t "$profile" \
-          "run-notify [${elapsed}s]: \`$cmd\` still running (PID $runpid). Output: $out. Last line: ${lastline}" \
+          "run-notify [${elapsed}s]: \`$cmd\` still running (PID $runpid). Output: $out. lines=${curlines} (+${delta}). Last line: ${lastline}" \
           >/dev/null 2>&1 || true
       fi
     fi
