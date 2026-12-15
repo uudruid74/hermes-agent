@@ -1474,6 +1474,20 @@ def run_conversation(
     # agent_init); default 3 preserves the prior hardcoded behavior for
     # objects without the attribute (older pickles / minimal stubs).
     max_compression_attempts = getattr(agent, "max_compression_attempts", 3)
+    # internal_only forces max_attempts=1 (agent_init, Evan 2026-11-10: a
+    # deterministic compressor gains nothing from retries). That cap is
+    # correct for the SIZE of each response to one pressure signal, but the
+    # provider-overflow handler credits the shared counter from every
+    # consumer — preflight passes, 413 strips, output-cap retries — so on an
+    # internal_only profile the counter is usually at 1 before the first
+    # hard overflow, and the terminal check below killed the session with
+    # zero compression passes on the provider's stronger signal (ornith
+    # 2026-12-15 06:55: "max compression attempts (1) reached" as the FIRST
+    # overflow). The deterministic pass is free (~200ms), so the overflow
+    # branch always gets at least one fresh attempt.
+    _overflow_compression_floor = 1 if getattr(agent, "context_compressor", None) is not None and getattr(
+        agent.context_compressor, "internal_only", False
+    ) is True else 0
     _last_preflight_pressure: Optional[int] = None
     _preflight_compression_blocked = _ctx.preflight_compression_blocked
     _turn_exit_reason = "unknown"  # Diagnostic: why the loop ended
@@ -5292,8 +5306,14 @@ def run_conversation(
                             f"context_length unchanged at {old_ctx:,})"
                         )
                         # Still count against compression_attempts so we don't
-                        # loop forever if the error keeps recurring.
-                        compression_attempts += 1
+                        # loop forever if the error keeps recurring. REBASE
+                        # to the overflow floor first: the shared counter may
+                        # already be at max from preflight passes, and
+                        # internal_only forces max_attempts=1 — without the
+                        # rebase the first output-cap overflow dies with zero
+                        # compression passes. After the rebase the counter
+                        # counts OVERFLOW passes only.
+                        compression_attempts = max(_overflow_compression_floor, 1)
                         if compression_attempts > max_compression_attempts:
                             agent._flush_status_buffer()
                             agent._vprint(f"{agent.log_prefix}❌ Max compression attempts ({max_compression_attempts}) reached.", force=True)
@@ -5447,7 +5467,15 @@ def run_conversation(
                             f"keeping context_length at {old_ctx:,} tokens and compressing."
                         )
 
-                    compression_attempts += 1
+                    # The deterministic overflow response is free (~200ms), so
+                    # the provider's hard overflow always earns at least one
+                    # fresh attempt. REBASE (not just clamp): the shared
+                    # counter may already be at max from preflight passes,
+                    # and internal_only forces max_attempts=1 — without the
+                    # rebase the very first overflow dies with zero
+                    # compression passes (ornith 2026-12-15 06:55). After
+                    # the rebase the counter counts OVERFLOW passes only.
+                    compression_attempts = max(_overflow_compression_floor, 1)
                     if compression_attempts > max_compression_attempts:
                         agent._flush_status_buffer()
                         agent._vprint(f"{agent.log_prefix}❌ Max compression attempts ({max_compression_attempts}) reached.", force=True)

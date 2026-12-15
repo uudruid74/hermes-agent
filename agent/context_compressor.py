@@ -174,6 +174,15 @@ _LEGACY_COMPRESSION_CONTINUATION_USER_CONTENT = (
     "no preserved user turn."
 )
 
+# User-role rows that carry runtime notifications rather than human intent.
+# They must never anchor the protected tail (see
+# _is_synthetic_compression_user_turn). Keep in sync with
+# _SYNTHETIC_USER_PREFIXES in agent/conversation_compression.py.
+_NON_HUMAN_USER_PREFIXES = (
+    "[BACKGROUND CURATOR — persistent file changes made after your ",
+    "[IMPORTANT: Background process ",
+)
+
 
 def _fresh_compaction_message_copy(msg: Dict[str, Any]) -> Dict[str, Any]:
     """Copy a message for compaction assembly without persistence markers.
@@ -4495,12 +4504,30 @@ This compaction should PRIORITISE preserving all information related to the focu
         if cls._is_context_summary_content(content):
             return True
         text = _content_text_for_contains(content).strip()
-        return text in {
+        if text in {
             COMPRESSION_CONTINUATION_USER_CONTENT,
             _LEGACY_COMPRESSION_CONTINUATION_USER_CONTENT,
         } or text.startswith(
             TODO_INJECTION_HEADER + "\n"
-        )
+        ):
+            return True
+        # Background-review curator notes and background-process watch
+        # notifications ride user-role rows but are runtime scaffolding,
+        # not user intent (both announce themselves as context-only in
+        # their first line). If one of these is the newest user-role row,
+        # the tail anchor (_ensure_last_user_message_in_tail, #10896)
+        # pins the protected tail to it and drags cut_idx back over
+        # ~25k tokens of mid-transcript turns — the compressible window
+        # empties, every compaction pass commits an N->N no-op, and an
+        # internal_only session walks straight into a fatal context
+        # overflow (ornith session 20261129_231949_b87ce523, 2026-12-15
+        # 06:55). Same contract as _SYNTHETIC_USER_PREFIXES in
+        # conversation_compression, which already classifies these
+        # prefixes as non-human for anchor restoration.
+        for prefix in _NON_HUMAN_USER_PREFIXES:
+            if text.startswith(prefix):
+                return True
+        return False
 
     @staticmethod
     def _validate_summary_user_provenance(summary: str, has_user_turn: bool) -> None:
@@ -7126,6 +7153,32 @@ This compaction should PRIORITISE preserving all information related to the focu
         compressed = _strip_historical_media(compressed)
 
         new_estimate = estimate_messages_tokens_rough(compressed)
+
+        # Anti-regression gate (ornith, 2026-12-15): a compaction that made
+        # the transcript LARGER must not commit. Two passes in the dying
+        # session committed at +268 and +3,061 rough tokens (handoff-merge
+        # and todo-snapshot assembly can out-grow what the selector shed),
+        # and the committed growth raised the very request that later
+        # hard-overflowed. Input estimate uses the same pre-prune snapshot
+        # the caller measured: ``messages`` was pruned/blank-echo-stripped
+        # in place, so compare against its own current estimate and treat
+        # any growth (new_estimate > pre_estimate) as a no-op — return the
+        # pruned input unchanged, WITHOUT incrementing compression_count or
+        # recording progress. Landing above target is fine (see below);
+        # landing above the INPUT is never a successful compaction.
+        pre_estimate = estimate_messages_tokens_rough(messages)
+        if pre_estimate > 0 and new_estimate > pre_estimate:
+            telemetry["failure_class"] = "compression_grew_transcript"
+            self._last_compression_savings_pct = 0.0
+            if not self.quiet_mode:
+                logger.warning(
+                    "Compression rejected: assembled payload grew the "
+                    "transcript (~%d -> ~%d tokens). Returning input "
+                    "unchanged.",
+                    pre_estimate,
+                    new_estimate,
+                )
+            return messages
 
         # NOTE (Evan, 2026-09-15): there is deliberately NO post-assembly
         # "did the fallback fit under tail_token_budget?" abort here.
