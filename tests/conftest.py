@@ -1039,9 +1039,9 @@ def pytest_configure(config):  # noqa: D401 — pytest hook
 _FULL_SUITE_BAN_THRESHOLD = 10_000
 _FULL_SUITE_BAN_TEXT = (
     "BANNED: full mega-suite (Evan 2026-12-03). Never run the whole tests/ "
-    "tree (~22k tests, >12 min, red baseline). Run TARGETED suites via "
+    "tree (~22k tests, >12 min, red baseline). Run explicit test FILES via "
     "hermes-test-cow, e.g.: hermes-test-cow /home/ekl/.hermes/hermes-agent "
-    "<suite> -q. There is NO override for this guard."
+    "tests/agent/test_x.py -q. There is NO override for this guard."
 )
 
 
