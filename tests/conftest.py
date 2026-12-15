@@ -1031,9 +1031,11 @@ def pytest_configure(config):  # noqa: D401 — pytest hook
 # count: `--ignore` / `-m` / `-x` / `--deselect` filter the collection
 # BELOW any count threshold, so a count-only guard is routinely bypassed.
 # Shape ban fires in pytest_configure BEFORE collection (instant, no 22k
-# collection first). The count check remains as a BACKSTOP for shapes like
-# `pytest tests/*/` where a shell glob expands to every subdir and no single
-# arg equals the tests root.
+# collection first). Rule is "files, never trees" (Evan 2026-12-15): ANY
+# positional arg resolving to a DIRECTORY dies — tests root, repo root, one
+# suite dir (tests/tools/), nested dir, or a multi-dir combo (tests/*\/ glob
+# expands to dirs and dies on the first). Only explicit test FILES pass. The
+# count check below is a BACKSTOP only for mass explicit-file enumeration.
 _FULL_SUITE_BAN_THRESHOLD = 10_000
 _FULL_SUITE_BAN_TEXT = (
     "BANNED: full mega-suite (Evan 2026-12-03). Never run the whole tests/ "
@@ -1048,28 +1050,85 @@ def _hard_exit_full_suite() -> None:
     os._exit(17)
 
 
-def _guard_full_suite_invocation(args, root) -> None:
-    """Ban full-suite invocation shapes before collection.
+# Options whose value is the NEXT argv element (not a collection path). Used so
+# a selector value — ``-k expr``, ``-m "not integration"``, ``-p
+# no:cacheprovider``, ``--ignore tests/slow``, ``--deselect node::id`` — can
+# never be mistaken for a positional path. ``--opt=value`` forms carry the value
+# inline and are already dropped by the "-" prefix test. Only options that
+# ALWAYS consume exactly one separate value belong here: over-including would
+# swallow a real collection path (unsafe), so ambiguous/optional-value options
+# are deliberately left out (their values are numbers/chars, never directories).
+_VALUE_TAKING_OPTS = {
+    "-k", "-m", "-p", "-o", "-W", "-n", "-r",
+    "--keyword", "--markers", "--plugin", "--override-ini",
+    "--pythonwarnings", "--verbosity", "--tb", "--capture", "--color",
+    "--code-highlight", "--doctest-glob", "--import-mode", "--assert",
+    "--maxfail", "--timeout", "--deselect", "--report",
+    # options whose value IS a path (must not be misread as a collection arg)
+    "--ignore", "--ignore-glob", "--pyargs", "--rootdir", "--basetemp",
+    "--pythonpath", "--log-file", "--junit-xml", "--junit-prefix",
+    "--log-level", "--log-format", "--log-date-format", "--log-cli-level",
+    "--log-file-level",
+}
 
-    ``args`` is ``config.invocation_params.args`` — NOTE: it contains FLAGS
-    TOO (e.g. ``-q``), not just positional paths. Filter to positionals
-    first, then ban: zero positional args (bare ``pytest -q`` in the repo
-    collects everything), any positional arg resolving to the tests root
-    (``tests``, ``tests/``, ``./tests``, absolute, symlinked —
-    ``resolve()`` covers all), and any positional arg resolving to the repo
-    root itself (``pytest .`` — same walk).
+
+def _true_positionals(args) -> list:
+    """Return only real path arguments from raw argv.
+
+    Drops flags and the values of value-taking flags so ``-p
+    no:cacheprovider`` / ``--ignore <dir>`` / ``-m "expr"`` can never be
+    classified as directory paths (which would otherwise trip a false ban),
+    and so the ban below reasons only about genuine collection targets.
     """
-    positional = [a for a in args if not str(a).startswith("-")]
+    out = []
+    it = iter(args)
+    for a in it:
+        s = str(a)
+        if s.startswith("-"):
+            # ``--opt=value`` inline form: nothing separate to consume.
+            # ``--opt value`` / ``-k value`` form: swallow the value.
+            if "=" not in s and s in _VALUE_TAKING_OPTS:
+                next(it, None)
+            continue
+        out.append(s)
+    return out
+
+
+def _guard_full_suite_invocation(args, root) -> None:
+    """Ban any tree-collecting invocation shape before collection.
+
+    ``args`` is ``config.invocation_params.args`` — raw argv: it contains
+    FLAGS too (``-q``) AND the values of value-taking options. Strip both via
+    :func:`_true_positionals`, then apply the hard rule ("files, never trees",
+    Evan 2026-12-15):
+
+    * zero positional args → hard-exit (bare ``pytest`` / ``pytest -q``
+      collects the entire repo);
+    * ANY positional arg resolving to a **directory** → hard-exit. One rule,
+      zero seams: the tests root, the repo root, a single suite dir
+      (``tests/tools/``), a nested dir, and a multi-dir combo (``tests/agent/
+      tests/run_agent/``) all resolve to a directory and all die. Only
+      explicit test **files** (``tests/agent/test_x.py``, optionally with
+      ``::node`` ids) pass.
+
+    A directory is a tree and a tree is what hammers the box. Targeted runs
+    name FILES. The count check below is a BACKSTOP only for mass explicit-file
+    enumeration. No env escape hatch (Evan 2026-12-04).
+    """
+    positional = _true_positionals(args)
     if not positional:
         _hard_exit_full_suite()
     root_resolved = Path(root).resolve()
     repo_resolved = root_resolved.parent
     for a in positional:
         try:
-            p = Path(a).resolve()
+            p = Path(str(a)).resolve()
         except Exception:
             continue
-        if p == root_resolved or p == repo_resolved:
+        # One rule, zero seams: a directory is a tree → die. This subsumes the
+        # tests-root and repo-root checks; they are kept explicit so ``root``
+        # stays in the contract and the intent is unmistakable.
+        if p == root_resolved or p == repo_resolved or p.is_dir():
             _hard_exit_full_suite()
 
 

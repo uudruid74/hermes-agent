@@ -112,13 +112,14 @@ def test_positional_symlinked_tests_arg_is_banned(monkeypatch, tmp_path):
 
 
 def test_targeted_paths_pass_through(monkeypatch, tmp_path):
+    """Explicit test FILES pass through — the only shape that runs ("files,
+    never trees", Evan 2026-12-15). Directory args die (see the tree-ban
+    cases); only a .py file, optionally with a ::node id, is targeted."""
     root = tmp_path / "tests"
     root.mkdir()
     calls = _capture(monkeypatch)
     for shape in (
-        "tests/agent",
         "tests/agent/test_x.py",
-        f"{root}/agent",
         f"{root}/agent/test_memory_recall_tool_pair.py",
     ):
         calls.clear()
@@ -135,7 +136,8 @@ def test_flags_are_not_positionals_and_do_not_trip_ban(monkeypatch, tmp_path):
     root.mkdir()
     calls = _capture(monkeypatch)
     _guard_full_suite_invocation(
-        ["tests/agent", "--ignore=tests/integration", "-m", "not integration"], root
+        ["tests/agent/test_x.py", "--ignore=tests/integration", "-m", "not integration"],
+        root,
     )
     assert "exit" not in calls
     assert not calls.get("written")
