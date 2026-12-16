@@ -47,6 +47,7 @@ from datetime import datetime
 from typing import Awaitable, Callable, Dict, Optional, Any, List, Tuple, Union, cast
 
 from agent.async_utils import consume_detached_task_result, safe_schedule_threadsafe
+from agent.conversation_loop import notify_worker_error_dispatcher
 from agent.conversation_compression import (
     COMPACTION_STATUS,
     COMPRESSION_RETRY_CONTEXT_REDUCED_STATUS_TEMPLATE,
@@ -5548,6 +5549,57 @@ class TurnRunner:
                 pass
             reset_current_session_key(_approval_session_token)
         ctx.result_holder[0] = result
+
+        # ── Worker-error router (Evan 2026-12-16) ─────────────────────────
+        # ANY model-stopping error (truncation "Response truncated due to
+        # output length limit", content-filter refusal, retry exhaustion,
+        # context-overflow death, invalid-response give-up) on a
+        # plan/kanban worker must go to the task's REVIEWER, not the user
+        # chat. Only when no AI dispatcher exists (human gate) does the
+        # error text continue to the user as before. Resolves the plan
+        # binding from the LIVE agent (the only place it's still in scope)
+        # and wakes the sticky dispatcher via the verified wake; the
+        # returned flag tells us whether to blank the user-facing error.
+        try:
+            _err_agent = ctx.agent_holder[0] if ctx.agent_holder else None
+            if _err_agent is not None:
+                _err_plan_task = None
+                try:
+                    from tools.plan_binding_adapter import (
+                        active_plan_task_id as _err_active_plan,
+                    )
+
+                    _err_plan_task = _err_active_plan(_err_agent)
+                except Exception:
+                    logger.debug(
+                        "worker-error router plan lookup failed", exc_info=True,
+                    )
+                _err_env_task = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+                if _err_plan_task or _err_env_task:
+                    _routed = notify_worker_error_dispatcher(
+                        _err_agent,
+                        error_text=str(
+                            result.get("error")
+                            or result.get("final_response")
+                            or ""
+                        ),
+                        plan_task_id=_err_plan_task,
+                        env_task=_err_env_task,
+                        bound=_err_plan_task is not None,
+                    )
+                    if _routed and result.get("failed") or result.get("error"):
+                        # Reviewer has the error — do not ALSO ship it to
+                        # the user chat (Evan: only send errors to the user
+                        # when there is no reviewer). Blank the response so
+                        # the delivery path sends nothing.
+                        result["final_response"] = (
+                            "⚠️ Worker error occurred — the task's "
+                            "reviewer has been notified and will follow "
+                            "up."
+                        )
+        except Exception:
+            logger.debug("worker-error router failed", exc_info=True)
+        # ── end worker-error router ────────────────────────────────────────
 
         # Signal the stream consumer that the agent is done
         if _stream_consumer is not None:

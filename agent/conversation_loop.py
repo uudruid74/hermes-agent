@@ -1333,6 +1333,41 @@ def _notify_context_engine_turn_complete(
         )
 
 
+def _resolve_task_dispatcher(task_id: str) -> Optional[str]:
+    """The sticky AI dispatcher/reviewer for ``task_id``, or ``None``.
+
+    Thin shared resolver over ``sticky_dispatcher_for_task`` (durable
+    dispatcher stamp → ``created_by`` → ``previous_task`` walk → origin
+    routing). ``None`` means human gate — the user IS the reviewer.
+    """
+    try:
+        from hermes_cli import kanban_db as kb
+
+        conn = kb.connect()
+        try:
+            return kb.sticky_dispatcher_for_task(conn, task_id)
+        finally:
+            conn.close()
+    except Exception:
+        logger.debug(
+            "dispatcher resolution failed (task=%s)", task_id, exc_info=True,
+        )
+        return None
+
+
+def _wake_task_dispatcher(dispatcher: str, message: str) -> bool:
+    """VERIFIED wake to the dispatcher (best-effort; never raises)."""
+    try:
+        from cron.scheduler import _bridge_cli_wake
+
+        return bool(_bridge_cli_wake(dispatcher, message))
+    except Exception:
+        logger.debug(
+            "dispatcher wake failed (%s)", dispatcher, exc_info=True,
+        )
+        return False
+
+
 def _notify_stall_dispatcher(
     agent: Any,
     *,
@@ -1362,48 +1397,101 @@ def _notify_stall_dispatcher(
     task_id = str(plan_task_id or env_task or "").strip()
     if not task_id:
         return
-    try:
-        from hermes_cli import kanban_db as kb
-
-        conn = kb.connect()
-        try:
-            dispatcher = kb.sticky_dispatcher_for_task(conn, task_id)
-        finally:
-            conn.close()
-        if not dispatcher:
-            logger.debug(
-                "stop-guard stall notice: no AI dispatcher for task=%s "
-                "(human gate) — origin status only",
-                task_id,
-            )
-            return
-        kind = "plan step" if bound else "kanban task"
-        message = (
-            f"⚠️ Stop-guard: {getattr(agent, 'agent_name', None) or 'worker'} "
-            f"exited {kind} {task_id} WITHOUT a terminal tool call "
-            f"({'plan advance/fail/block' if bound else 'kanban_complete/kanban_block'}). "
-            f"The step/task is still open. Review with: plan review {task_id} "
-            f"approved|denied — or nudge the worker forward yourself."
-        )
-        from cron.scheduler import _bridge_cli_wake
-
-        delivered = _bridge_cli_wake(dispatcher, message)
-        if delivered:
-            logger.info(
-                "stop-guard stall notice delivered to dispatcher=%s task=%s",
-                dispatcher, task_id,
-            )
-        else:
-            logger.warning(
-                "stop-guard stall notice FAILED to reach dispatcher=%s "
-                "task=%s (wake not confirmed)",
-                dispatcher, task_id,
-            )
-    except Exception:
+    dispatcher = _resolve_task_dispatcher(task_id)
+    if not dispatcher:
         logger.debug(
-            "stop-guard dispatcher notify failed (task=%s)", task_id,
-            exc_info=True,
+            "stop-guard stall notice: no AI dispatcher for task=%s "
+            "(human gate) — origin status only",
+            task_id,
         )
+        return
+    kind = "plan step" if bound else "kanban task"
+    message = (
+        f"⚠️ Stop-guard: {getattr(agent, 'agent_name', None) or 'worker'} "
+        f"exited {kind} {task_id} WITHOUT a terminal tool call "
+        f"({'plan advance/fail/block' if bound else 'kanban_complete/kanban_block'}). "
+        f"The step/task is still open. Review with: plan review {task_id} "
+        f"approved|denied — or nudge the worker forward yourself."
+    )
+    delivered = _wake_task_dispatcher(dispatcher, message)
+    if delivered:
+        logger.info(
+            "stop-guard stall notice delivered to dispatcher=%s task=%s",
+            dispatcher, task_id,
+        )
+    else:
+        logger.warning(
+            "stop-guard stall notice FAILED to reach dispatcher=%s "
+            "task=%s (wake not confirmed)",
+            dispatcher, task_id,
+        )
+
+
+def notify_worker_error_dispatcher(
+    agent: Any,
+    *,
+    error_text: str,
+    plan_task_id: Optional[str],
+    env_task: str,
+    bound: bool,
+) -> bool:
+    """Route a model-stopping worker error to its reviewer; True if routed.
+
+    Evan 2026-12-16: "*anything* that stops the model" — truncation
+    (``finish_reason=length``), content-filter refusals, retry exhaustion,
+    context-overflow deaths — must wake the task's reviewer/dispatcher, NOT
+    the user chat. Only when there is NO reviewer does the error fall back
+    to the user (caller keeps the user-facing text in that case).
+
+    The wake carries everything the reviewer asked for: which worker, the
+    plan/task id they were working, the error text, and a prompt to
+    investigate and tell the worker when it's safe to continue. Like the
+    stop-guard notice this is report-only toward the WORKER (Evan
+    2026-10-27: never auto-kick) — the reviewer decides when to re-drive.
+
+    Returns True when a dispatcher was resolved (caller may suppress the
+    user-facing error), False when there is no AI dispatcher (human gate —
+    the user fallback applies).
+    """
+    task_id = str(plan_task_id or env_task or "").strip()
+    if not task_id:
+        return False
+    dispatcher = _resolve_task_dispatcher(task_id)
+    if not dispatcher:
+        logger.debug(
+            "worker-error notice: no AI dispatcher for task=%s "
+            "(human gate) — user fallback applies",
+            task_id,
+        )
+        return False
+    worker = (
+        getattr(agent, "agent_name", None)
+        or getattr(agent, "name", None)
+        or "the worker"
+    )
+    kind = "plan step" if bound else "kanban task"
+    message = (
+        f"⚠️ Worker error — {worker} stopped mid-{kind} {task_id}.\n"
+        f"Error: {str(error_text or 'unknown error')[:800]}\n"
+        f"Investigate what stopped the model (worker session logs, provider "
+        f"output — truncation, refusal, provider outage, context overflow), "
+        f"fix or wait it out, then tell {worker} when it's safe to continue "
+        f"and to resume {task_id} (plan continue / a direct nudge — as "
+        f"appropriate). Do NOT assume the step/task completed."
+    )
+    delivered = _wake_task_dispatcher(dispatcher, message)
+    if delivered:
+        logger.info(
+            "worker-error notice delivered to dispatcher=%s task=%s",
+            dispatcher, task_id,
+        )
+    else:
+        logger.warning(
+            "worker-error notice FAILED to reach dispatcher=%s task=%s "
+            "(wake not confirmed)",
+            dispatcher, task_id,
+        )
+    return True
 
 
 def run_conversation(
