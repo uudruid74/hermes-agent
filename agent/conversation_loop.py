@@ -1333,6 +1333,79 @@ def _notify_context_engine_turn_complete(
         )
 
 
+def _notify_stall_dispatcher(
+    agent: Any,
+    *,
+    plan_task_id: Optional[str],
+    env_task: str,
+    bound: bool,
+) -> None:
+    """Wake the AI dispatcher when a worker exits without a terminal tool.
+
+    The in-loop stop-guard's ``_emit_status`` only reaches the WORKER's own
+    origin chat — the sticky dispatcher/reviewer never hears about it, so a
+    stalled step is invisible to exactly the agent that can re-drive it
+    (ornith t_8ec07b41, 2026-12-15: Evan saw the ⚠️ in Telegram; zephyr, the
+    task's dispatcher, got nothing). This mirrors the cmd_advance review
+    request: resolve the sticky dispatcher and wake it via the VERIFIED
+    ``_bridge_cli_wake`` channel.
+
+    Best-effort BY DESIGN (Evan's 2026-10-27 rule stands: report, never
+    auto-kick the WORKER). This notifies the dispatcher — a human-side
+    observer — not the worker; the worker is not nudged, continued, or
+    resumed by this path. Every failure mode is swallowed with a debug log:
+    the turn is exiting regardless, and a failed dispatcher wake must never
+    crash the exit path. Human-gate plans (no AI dispatcher) resolve to
+    ``None`` and are silently skipped — the origin-chat status is their
+    intended signal.
+    """
+    task_id = str(plan_task_id or env_task or "").strip()
+    if not task_id:
+        return
+    try:
+        from hermes_cli import kanban_db as kb
+
+        conn = kb.connect()
+        try:
+            dispatcher = kb.sticky_dispatcher_for_task(conn, task_id)
+        finally:
+            conn.close()
+        if not dispatcher:
+            logger.debug(
+                "stop-guard stall notice: no AI dispatcher for task=%s "
+                "(human gate) — origin status only",
+                task_id,
+            )
+            return
+        kind = "plan step" if bound else "kanban task"
+        message = (
+            f"⚠️ Stop-guard: {getattr(agent, 'agent_name', None) or 'worker'} "
+            f"exited {kind} {task_id} WITHOUT a terminal tool call "
+            f"({'plan advance/fail/block' if bound else 'kanban_complete/kanban_block'}). "
+            f"The step/task is still open. Review with: plan review {task_id} "
+            f"approved|denied — or nudge the worker forward yourself."
+        )
+        from cron.scheduler import _bridge_cli_wake
+
+        delivered = _bridge_cli_wake(dispatcher, message)
+        if delivered:
+            logger.info(
+                "stop-guard stall notice delivered to dispatcher=%s task=%s",
+                dispatcher, task_id,
+            )
+        else:
+            logger.warning(
+                "stop-guard stall notice FAILED to reach dispatcher=%s "
+                "task=%s (wake not confirmed)",
+                dispatcher, task_id,
+            )
+    except Exception:
+        logger.debug(
+            "stop-guard dispatcher notify failed (task=%s)", task_id,
+            exc_info=True,
+        )
+
+
 def run_conversation(
     agent,
     user_message: Any,
@@ -7874,6 +7947,22 @@ def run_conversation(
                             "⚠️ Kanban worker exited without "
                             "kanban_complete/kanban_block — reported, not nudged"
                         )
+                    # Router fix (ornith t_8ec07b41, 2026-12-15): the status
+                    # above only reaches the WORKER's own origin chat — the
+                    # dispatcher/reviewer never wakes, so a reviewerless
+                    # stalled step sits invisible (Evan saw the ⚠️ in
+                    # Telegram; zephyr — sticky dispatcher for this task —
+                    # got nothing). Notify the resolved AI dispatcher with
+                    # the VERIFIED wake (same channel as cmd_advance's review
+                    # request), best-effort and once per exit: the turn is
+                    # over either way, and a failed wake must not raise into
+                    # the exit path. Human-gate plans (no AI dispatcher)
+                    # already have the status as their sole signal.
+                    _notify_stall_dispatcher(
+                        agent, plan_task_id=_bound_plan_task,
+                        env_task=os.environ.get("HERMES_KANBAN_TASK", ""),
+                        bound=_bound_plan_task is not None,
+                    )
 
                 messages.append(final_msg)
                 
