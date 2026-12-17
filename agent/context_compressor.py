@@ -4503,11 +4503,20 @@ This compaction should PRIORITISE preserving all information related to the focu
         if cls._is_context_summary_content(content):
             return True
         text = _content_text_for_contains(content).strip()
-        if text in {
-            COMPRESSION_CONTINUATION_USER_CONTENT,
-            _LEGACY_COMPRESSION_CONTINUATION_USER_CONTENT,
-        } or text.startswith(
-            TODO_INJECTION_HEADER + "\n"
+        # The continuation markers are PREFIX markers: the repair path
+        # (repair_message_sequence Pass 2) legitimately merges consecutive
+        # user rows by appending — a delivery envelope that landed in a
+        # turn ending with the marker produces
+        # MARKER + "\n\n" + envelope. Exact equality broke classification
+        # on that merged row (ornith t_8ec07b41, 2026-12-17 06:35: idx 1
+        # read as a real human turn, the tail anchor pinned to it, 239 of
+        # 241 messages protected, middle_window_tokens=0, every pass a
+        # no-op). A marker that no longer heads its row is meaningless;
+        # anything after it is repair-merge residue, not human intent.
+        if (
+            text.startswith(COMPRESSION_CONTINUATION_USER_CONTENT)
+            or text.startswith(_LEGACY_COMPRESSION_CONTINUATION_USER_CONTENT)
+            or text.startswith(TODO_INJECTION_HEADER + "\n")
         ):
             return True
         # Background-review curator notes and background-process watch
