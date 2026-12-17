@@ -929,6 +929,26 @@ def _notify_root_plan_closed(
         title=task["title"],
     )
 
+    # Terminal plan close runs the SAME completion machinery as
+    # kanban_complete: workspace auto-commit, scratch cleanup, and the
+    # completed lifecycle hook. Before this, `_close_plan_in_txn` wrote
+    # `status='done'` by hand and the side-effects never ran — a
+    # plan-bound task closed via `plan advance`/`plan review` left its
+    # worktree uncommitted and its scratch workspace undeleted (Evan,
+    # 2026-12-16: "sounds like duplicate code for no reason").
+    # Only a root `done` close owns completion side-effects: a parent
+    # restore keeps the lineage alive (the parent will close later) and
+    # failed/test-complete closures are not completions.
+    if outcome != "done":
+        return
+    from hermes_cli.kanban_db import _run_completion_side_effects
+
+    _run_completion_side_effects(
+        conn,
+        result.task_id,
+        summary=summary_row["body"] if summary_row else None,
+    )
+
 
 def set_clarify_flag(
     conn: sqlite3.Connection,

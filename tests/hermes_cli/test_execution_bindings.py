@@ -440,3 +440,131 @@ def test_continue_blocked_plan_converts_to_manual_and_rebinds(tmp_path):
         assert event["kind"] == "plan-continued"
         payload = json.loads(event["payload"])
         assert payload["from_status"] == "blocked"
+
+
+# ---------------------------------------------------------------------------
+# Plan close completion side-effects (t_7acfa6ee) — the plan path must reuse
+# complete_task's completion machinery, not hand-write status='done'.
+# ---------------------------------------------------------------------------
+
+def _scratch_workspace(root, task_id):
+    """Create a managed-looking git workspace with uncommitted changes."""
+    import subprocess as sp
+
+    ws = root / "workspaces" / task_id
+    ws.mkdir(parents=True)
+    sp.run(["git", "init", "-q"], cwd=ws, check=True)
+    (ws / "result.txt").write_text("deliverable\n")
+    return ws
+
+
+def test_plan_root_close_auto_commits_workspace_and_cleans_up(
+    tmp_path, monkeypatch
+):
+    """A root plan closed `done` runs the SAME completion side-effects as
+    kanban_complete: the workspace is auto-committed and the scratch
+    workspace is cleaned up. Before t_7acfa6ee, `_close_plan_in_txn`
+    wrote status='done' by hand and the side-effects never ran."""
+    import subprocess as sp
+
+    ws = _scratch_workspace(tmp_path, "t_root")
+    cleaned: list[str] = []
+    monkeypatch.setattr(
+        "hermes_cli.kanban_db._is_managed_scratch_path",
+        lambda p: True,
+    )
+    # Cleanup deletion is orthogonal here (complete_task already owns its
+    # contract); no-op it so the workspace survives for git verification.
+    monkeypatch.setattr(
+        "hermes_cli.kanban_db._cleanup_workspace",
+        lambda conn_, task_id: cleaned.append(task_id),
+    )
+    with kb.connect(tmp_path / "kanban.db") as conn:
+        _insert_task(conn, "t_root")
+        conn.execute(
+            "UPDATE tasks SET workspace_kind='scratch', workspace_path=? "
+            "WHERE id='t_root'",
+            (str(ws),),
+        )
+        conn.commit()
+        current = bindings.bootstrap_worker_binding(conn, _key(), "t_root")
+        monkeypatch.setattr(
+            "hermes_cli.kanban._notify_kanban_status_change",
+            lambda *_a, **_kw: None,
+        )
+
+        bindings.close_plan(
+            conn,
+            _key(),
+            expected_task_id="t_root",
+            expected_revision=current.revision,
+            outcome="done",
+            reason=None,
+            actor="Wintermute",
+        )
+
+        # Auto-commit ran: the deliverable is committed in the workspace.
+        log = sp.run(
+            ["git", "-C", str(ws), "log", "--oneline"],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        assert log.strip(), "plan close never committed the workspace"
+
+        # The completion machinery ran: cleanup was invoked for this task.
+        assert cleaned == ["t_root"]
+
+        # The hand-written UPDATE is the ONLY status write; the completion
+        # machinery must not have blocked it — status is done.
+        assert conn.execute(
+            "SELECT status FROM tasks WHERE id='t_root'"
+        ).fetchone()[0] == "done"
+
+
+def test_plan_close_with_parent_restore_does_not_complete_side_effects(
+    tmp_path, monkeypatch
+):
+    """A child close that RESTORES a parent keeps the lineage alive —
+    no completion side-effects fire on the closing child."""
+    import subprocess as sp
+
+    ws = _scratch_workspace(tmp_path, "t_child")
+    with kb.connect(tmp_path / "kanban.db") as conn:
+        _insert_task(conn, "t_parent")
+        _insert_task(conn, "t_child", previous_task="t_parent")
+        conn.execute(
+            "UPDATE tasks SET workspace_kind='scratch', workspace_path=? "
+            "WHERE id='t_child'",
+            (str(ws),),
+        )
+        conn.commit()
+        parent = bindings.bootstrap_worker_binding(conn, _key(), "t_parent")
+        conn.execute(
+            "UPDATE execution_bindings SET task_id='t_child', revision=? "
+            "WHERE profile=? AND root_session_id=?",
+            (parent.revision + 1, _key().profile, _key().root_session_id),
+        )
+        conn.commit()
+        child = bindings.require_binding(conn, _key())
+        monkeypatch.setattr(
+            "hermes_cli.kanban._notify_kanban_status_change",
+            lambda *_a, **_kw: None,
+        )
+
+        result = bindings.close_plan(
+            conn,
+            _key(),
+            expected_task_id="t_child",
+            expected_revision=child.revision,
+            outcome="done",
+            reason=None,
+            actor="Wintermute",
+        )
+
+        assert result.closed is True
+        assert result.restored_task_id == "t_parent"
+        # Parent-restore close: workspace NOT auto-committed (still dirty).
+        status = sp.run(
+            ["git", "-C", str(ws), "status", "--porcelain"],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        assert status.strip(), "parent-restore close must not complete the child"

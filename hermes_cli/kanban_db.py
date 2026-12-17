@@ -6301,6 +6301,58 @@ def _bug_autoremove_resolve(
         _log.debug("bug autoremove resolution failed for task=%s", task_id, exc_info=True)
 
 
+def _run_completion_side_effects(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    summary: Optional[str] = None,
+    result: Optional[str] = None,
+) -> None:
+    """Shared post-commit completion side-effects (ONE source of truth).
+
+    Runs the workspace auto-commit, scratch-workspace cleanup, and the
+    ``kanban_task_completed`` lifecycle hook — exactly what
+    :func:`complete_task` has always done after its transaction commits.
+    Called by ``complete_task`` and by the manual-Plan close path
+    (``_notify_root_plan_closed``), so a plan that reaches its terminal
+    state goes through the SAME completion machinery instead of a second
+    hand-written ``UPDATE tasks SET status='done'`` (Evan, 2026-12-16:
+    "Sounds like duplicate code for no reason").
+    """
+    task = get_task(conn, task_id)
+    if task is None:
+        return
+    # Workspace auto-commit — the completion commit.
+    try:
+        commit_sha = _auto_commit_task_workspace(
+            task,
+            summary if summary is not None else result,
+        )
+        if commit_sha:
+            _log.info("Auto-committed task %s as %s", task_id, commit_sha)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        from agent.redact import redact_sensitive_text
+
+        detail = redact_sensitive_text(str(exc), force=True)
+        _log.warning(
+            "Task %s auto-commit failed; completion remains done: %s",
+            task_id,
+            detail,
+            exc_info=True,
+        )
+    # Recompute ready status for dependents (separate txn so children see done).
+    recompute_ready(conn)
+    # Clean up the scratch workspace and any stale tmux session for the worker.
+    _cleanup_workspace(conn, task_id)
+    _fire_kanban_lifecycle_hook(
+        "kanban_task_completed",
+        task_id,
+        board=task.board,
+        assignee=task.assignee,
+        summary=(summary if summary is not None else result),
+    )
+
+
 def complete_task(
     conn: sqlite3.Connection,
     task_id: str,
@@ -6478,26 +6530,42 @@ def complete_task(
         _bug_body = (_bug_row[1] or "") if _bug_row else ""
     completed_task = get_task(conn, task_id)
     auto_commit_warning = None
-    if completed_task is not None:
-        try:
+    # Shared completion core (auto-commit + recompute_ready + workspace
+    # cleanup + lifecycle hook) — also used by the Plan close path.
+    try:
+        _task_for_commit = completed_task
+        if _task_for_commit is None:
+            _task_for_commit = get_task(conn, task_id)
+        if _task_for_commit is not None:
             commit_sha = _auto_commit_task_workspace(
-                completed_task,
+                _task_for_commit,
                 summary if summary is not None else result,
             )
             if commit_sha:
                 _log.info("Auto-committed task %s as %s", task_id, commit_sha)
-        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-            from agent.redact import redact_sensitive_text
-
-            detail = redact_sensitive_text(str(exc), force=True)
-            auto_commit_warning = f"auto-commit failed: {detail}"
-            _log.warning(
-                "Task %s auto-commit failed; completion remains done: %s",
+            # Workspace cleanup + lifecycle hook + ready recompute.
+            recompute_ready(conn)
+            _cleanup_workspace(conn, task_id)
+            _fire_kanban_lifecycle_hook(
+                "kanban_task_completed",
                 task_id,
-                detail,
-                exc_info=True,
+                board=_task_for_commit.board,
+                assignee=_task_for_commit.assignee,
+                run_id=run_id,
+                summary=(summary if summary is not None else result),
             )
-    # Post-txn best-effort: resolve the bug file named by body or legacy title.
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        from agent.redact import redact_sensitive_text
+
+        detail = redact_sensitive_text(str(exc), force=True)
+        auto_commit_warning = f"auto-commit failed: {detail}"
+        _log.warning(
+            "Task %s auto-commit failed; completion remains done: %s",
+            task_id,
+            detail,
+            exc_info=True,
+        )
+    # Post-txn best-effort: resolve the bug file named by legacy title.
     try:
         _bug_autoremove_resolve(
             task_id,
@@ -6533,19 +6601,7 @@ def complete_task(
     # just tracks "is there a current pathology the breaker should
     # care about", and a success resets that question.
     _clear_failure_counter(conn, task_id)
-    # Recompute ready status for dependents (separate txn so children see done).
-    recompute_ready(conn)
-    # Clean up the scratch workspace and any stale tmux session for the worker.
-    _cleanup_workspace(conn, task_id)
     _done_task = completed_task or get_task(conn, task_id)
-    _fire_kanban_lifecycle_hook(
-        "kanban_task_completed",
-        task_id,
-        board=(_done_task.board if _done_task else DEFAULT_BOARD),
-        assignee=_done_task.assignee if _done_task else None,
-        run_id=run_id,
-        summary=(summary if summary is not None else result),
-    )
     try:
         from hermes_cli.kanban import _notify_kanban_status_change
         notify_summary = summary or result
@@ -6564,7 +6620,9 @@ def complete_task(
         )
     except Exception:
         _log.exception("kanban completion notification failed for task=%s", task_id)
-    _release_wake_task_binding(task_id, _done_task.assignee if _done_task else None)
+    _release_wake_task_binding(
+        task_id, _done_task.assignee if _done_task else None
+    )
     return True
 
 
