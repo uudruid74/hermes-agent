@@ -4526,7 +4526,13 @@ This compaction should PRIORITISE preserving all information related to the focu
         for prefix in _NON_HUMAN_USER_PREFIXES:
             if text.startswith(prefix):
                 return True
-        return False
+        # Peer-agent wake / plan-review delivery envelopes (2026-12-17):
+        # tag-aware body match — '[ornith] Advancement has been denied...'
+        # strips to the envelope body and classifies synthetic, while a
+        # tagged human turn ('[Evan] What happened?') stays real.
+        from agent.synthetic_user_rows import is_delivery_envelope_user_turn
+
+        return is_delivery_envelope_user_turn(message)
 
     @staticmethod
     def _validate_summary_user_provenance(summary: str, has_user_turn: bool) -> None:

@@ -46,3 +46,60 @@ NON_HUMAN_USER_PREFIXES = (
     # conversation_compression synthetic markers:
     "[Your active task list was preserved across context compression]",
 )
+
+
+# ── Peer-agent wake / plan-review delivery envelopes (2026-12-17) ──────────
+# Cross-agent wakes ('hermes send -t', tell) and plan-tool step notices ride
+# user-role rows in the recipient's session. They arrive through shared
+# multi-user threads, so gateway/run.py sender-prefixes them as
+# '[profile] <body>' — the optional tag is TRANSPORT, not authorship, and
+# the body is the discriminator.
+#
+# These rows are continuity state, not human intent: if one is the newest
+# user-role row, _ensure_last_user_message_in_tail (#10896) pins the tail
+# cut to it — on ornith's live transcript the newest such row sat at idx 2,
+# the compressible window collapsed to 3 rows, and every compression pass
+# no-opped (session 20261129_231949_b87ce523, 2026-12-17 04:40). The
+# compressor was honest; the WINDOW was the casualty. Same failure class as
+# the wake-note anchor above, one emitter family later.
+
+import re as _re
+
+_SENDER_TAG_RE = _re.compile(r"^\[[^\]\n]{1,64}\] ")
+
+
+def strip_sender_tag(text):
+    """Remove one leading gateway sender tag ('[profile] ') if present."""
+    if isinstance(text, str):
+        return _SENDER_TAG_RE.sub("", text, count=1)
+    return text
+
+
+# Envelope BODY prefixes (matched AFTER tag-strip). Source emitters:
+WAKE_ENVELOPE_BODY_PREFIXES = (
+    # gateway/mention_wake.py:280 — tell/mention wake envelope
+    "Incoming message from ",
+)
+PLAN_NOTICE_BODY_PREFIXES = (
+    # tools/plan_binding_adapter.py — worker-facing review notifications
+    "Advancement has been denied. Reason: ",
+    "Task t_",            # 'Task <id> Step N Approved by ...' / 'auto-approved.'
+    "Now complete Step ",
+    "Step ",              # 'Step N summary submitted. Pause and wait for '
+)
+ENVELOPE_BODY_PREFIXES = WAKE_ENVELOPE_BODY_PREFIXES + PLAN_NOTICE_BODY_PREFIXES
+
+
+def is_delivery_envelope_user_turn(message):
+    """True for user-role rows whose body is a wake/plan delivery envelope.
+
+    Tag-aware: strips one '[profile] ' sender tag before matching, so both
+    the tagged and untagged delivery shapes classify. A tagged HUMAN message
+    ('[Evan] What happened?') strips to prose that matches no envelope
+    prefix and stays real.
+    """
+    content = message.get("content")
+    if not isinstance(content, str):
+        return False
+    body = strip_sender_tag(content).strip()
+    return any(body.startswith(p) for p in ENVELOPE_BODY_PREFIXES)
