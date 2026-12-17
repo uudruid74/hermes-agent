@@ -7208,8 +7208,16 @@ def run_conversation(
                     # these add 20-30K tokens the messages-only
                     # estimate misses, which can skip compression
                     # past the configured threshold (#14695).
+                    # system_prompt: here ``messages`` is the raw stored
+                    # transcript (NOT api_messages, which gets the system
+                    # row prepended at the L2117-2121 build), so the
+                    # request estimate is blind to the system prompt
+                    # without this kwarg (t_65211a59 step 4: the only
+                    # trigger site that omits it).
                     _real_tokens = estimate_request_tokens_rough(
-                        messages, tools=agent.tools or None
+                        messages,
+                        system_prompt=active_system_prompt or "",
+                        tools=agent.tools or None,
                     )
 
                 _force_plan_completion_compression = bool(

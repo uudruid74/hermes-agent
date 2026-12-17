@@ -26,6 +26,15 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional
 
+# Canonical synthetic user-row prefixes: single source of truth lives in
+# agent/synthetic_user_rows.py (dependency-free leaf — imported at module
+# level by both this module and conversation_compression without cycles,
+# t_65211a59).
+from agent.synthetic_user_rows import NON_HUMAN_USER_PREFIXES as _NON_HUMAN_USER_PREFIXES  # noqa: E402
+
+
+
+
 from agent.auxiliary_client import (
     AuxiliaryExplicitCancellation,
     _is_connection_error,
@@ -173,16 +182,6 @@ _LEGACY_COMPRESSION_CONTINUATION_USER_CONTENT = (
     "This marker exists because the compacted transcript contained "
     "no preserved user turn."
 )
-
-# User-role rows that carry runtime notifications rather than human intent.
-# They must never anchor the protected tail (see
-# _is_synthetic_compression_user_turn). Keep in sync with
-# _SYNTHETIC_USER_PREFIXES in agent/conversation_compression.py.
-_NON_HUMAN_USER_PREFIXES = (
-    "[BACKGROUND CURATOR — persistent file changes made after your ",
-    "[IMPORTANT: Background process ",
-)
-
 
 def _fresh_compaction_message_copy(msg: Dict[str, Any]) -> Dict[str, Any]:
     """Copy a message for compaction assembly without persistence markers.

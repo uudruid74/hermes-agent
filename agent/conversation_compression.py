@@ -74,6 +74,12 @@ from agent.context_engine import (
 )
 from agent.model_metadata import estimate_request_tokens_rough
 from agent.session_activity import ActivityProvenance, normalize_activity_provenance
+# Single source of truth for synthetic user-row prefixes: the
+# dependency-free leaf module (t_65211a59). Imported from the leaf, not from
+# context_compressor, because context_compressor is in a dense import cycle
+# with turn_context — importing it here at module level can re-enter a
+# partially-initialized module.
+from agent.synthetic_user_rows import NON_HUMAN_USER_PREFIXES as _NON_HUMAN_USER_PREFIXES
 
 logger = logging.getLogger(__name__)
 
@@ -1955,13 +1961,7 @@ def conversation_history_after_compression(
     return None
 
 
-_SYNTHETIC_USER_PREFIXES = (
-    "[System: Your previous response was truncated",
-    "[System: The previous response was cut off",
-    "[System: Your previous tool call",
-    "[Your active task list was preserved across context compression]",
-    "[IMPORTANT: Background process ",
-)
+_SYNTHETIC_USER_PREFIXES = _NON_HUMAN_USER_PREFIXES  # noqa: F405  (single source of truth: agent/context_compressor.py, t_65211a59)
 
 
 def _message_text(message: Any) -> str:
@@ -3125,6 +3125,56 @@ def compress_context(
             _release_lock()
             return messages, _existing_sp
 
+        # ── Zero-removal + no-fit gate (t_65211a59) ─────────────────────────
+        # A pass that removed ZERO messages and still leaves the assembled
+        # request over the context window is a FAILED attempt, not a success.
+        # The content-equality gate above cannot see it: a prune-only pass
+        # digests tool results in place (content changes, count unchanged),
+        # slips past the equality check, commits, and logs
+        # "compression done: messages=N->N" as success — ornith's
+        # t_8ec07b41 streak (213 consecutive no-op passes, rough 56k->72k,
+        # three hard HTTP 400s). Progress here means the transcript shrank
+        # OR the request now fits; neither is true -> abort, no commit.
+        _cc_for_fit = getattr(agent, "context_compressor", None)
+        _ctx_len = getattr(_cc_for_fit, "context_length", None)
+        # isinstance guard: engine doubles and MagicMock compressors carry a
+        # non-int context_length; the fit verdict is only meaningful for a
+        # real configured window.
+        if not isinstance(_ctx_len, int) or isinstance(_ctx_len, bool):
+            _ctx_len = None
+        if (
+            len(compressed) == len(messages_before_compression)
+            and _ctx_len
+        ):
+            _post_est = estimate_request_tokens_rough(
+                compressed,
+                system_prompt=getattr(agent, "_cached_system_prompt", None) or "",
+                tools=getattr(agent, "tools", None) or None,
+            )
+            if _post_est > _ctx_len:
+                logger.error(
+                    "Compression removed no messages and the request still "
+                    "exceeds the window (session=%s): ~%s vs %s — aborting "
+                    "without commit (t_65211a59).",
+                    agent.session_id or "none",
+                    f"{_post_est:,}", f"{_ctx_len:,}",
+                )
+                if messages != messages_before_compression:
+                    messages[:] = copy.deepcopy(messages_before_compression)
+                _existing_sp = getattr(agent, "_cached_system_prompt", None)
+                if not _existing_sp:
+                    _existing_sp = agent._build_system_prompt(system_message)
+                _emit_compression_attempt_telemetry(
+                    agent,
+                    started_at=_attempt_started_at,
+                    commit_status="aborted",
+                    split_status="aborted",
+                    failure_class="no_progress_request_over_window",
+                )
+                _release_lock()
+                return messages, _existing_sp
+
+
         if not compressed:
             logger.error(
                 "context compression returned an empty transcript; refusing to "
@@ -3613,6 +3663,32 @@ def compress_context(
             tools=agent.tools or None,
         )
         agent.context_compressor.last_compression_rough_tokens = _compressed_est
+        # ── Post-pass request-fit verdict (t_65211a59) ──────────────────────
+        # The full-request estimate (messages + system + schemas) is the one
+        # number that says whether this pass actually made the request fit.
+        # When it still exceeds the window, the pass is NOT a success even if
+        # it removed rows: the telemetry must not read "committed", the
+        # boundary trigger must not be consumed, and the real-usage
+        # effectiveness latch must stay disarmed. (Pre-fix this estimate was
+        # stored and printed but never compared — ornith's t_8ec07b41 streak
+        # committed passes at ~72,027 vs a 65,535 window.)
+        _ctx_len_commit = getattr(
+            agent.context_compressor, "context_length", None
+        )
+        _request_over_window = (
+            isinstance(_ctx_len_commit, int)
+            and not isinstance(_ctx_len_commit, bool)
+            and _ctx_len_commit > 0
+            and _compressed_est > _ctx_len_commit
+        )
+        if _request_over_window:
+            logger.error(
+                "Compression ran but the assembled request still exceeds the "
+                "window (session=%s): ~%s vs %s. Not reporting success.",
+                agent.session_id or "none",
+                f"{_compressed_est:,}",
+                f"{agent.context_compressor.context_length:,}",
+            )
         agent.context_compressor.last_prompt_tokens = -1
         agent.context_compressor.last_completion_tokens = 0
         agent.context_compressor.awaiting_real_usage_after_compression = True
@@ -3620,7 +3696,7 @@ def compress_context(
         # the full compaction boundary. Exceptions, aborts, and no-op attempts
         # leave this false, so unrelated later usage cannot be charged to an
         # attempt that never changed the transcript.
-        if _compression_made_progress:
+        if _compression_made_progress and not _request_over_window:
             record_boundary = getattr(
                 type(agent.context_compressor),
                 "record_completed_compaction",
@@ -3675,15 +3751,23 @@ def compress_context(
             f"{_compressed_est:,}",
         )
         _commit_status = "committed" if split_status in {"not_applicable", "in_place_committed", "rotated_committed"} else "aborted"
+        if _request_over_window:
+            # t_65211a59: a pass that leaves the request over the window is
+            # a failed attempt — never report it as committed.
+            _commit_status = "aborted"
         _emit_compression_attempt_telemetry(
             agent,
             started_at=_attempt_started_at,
             commit_status=_commit_status,
             split_status=split_status,
             failure_class=(
-                "session_split_failed"
-                if split_status in {"failed_not_indexed", "aborted"}
-                else None
+                "request_over_window"
+                if _request_over_window
+                else (
+                    "session_split_failed"
+                    if split_status in {"failed_not_indexed", "aborted"}
+                    else None
+                )
             ),
         )
         return compressed, new_system_prompt
