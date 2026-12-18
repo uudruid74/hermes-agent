@@ -87,7 +87,20 @@ PLAN_NOTICE_BODY_PREFIXES = (
     "Now complete Step ",
     "Step ",              # 'Step N summary submitted. Pause and wait for '
 )
-ENVELOPE_BODY_PREFIXES = WAKE_ENVELOPE_BODY_PREFIXES + PLAN_NOTICE_BODY_PREFIXES
+# agent/chat_completion_helpers.py — the turn-loop's max-iterations notice,
+# appended to `messages` as a user row when the tool-calling cap is hit.
+# Runtime scaffolding (forces a summary response), never human intent.
+# On ornith (2026-12-17 18:14) it sat at idx 2 of a 142-row transcript,
+# anchored the tail, emptied the window, and 1,094 no-progress passes
+# death-looped the session at ~2.2s cadence.
+ITERATION_LIMIT_BODY_PREFIXES = (
+    "You've reached the maximum number of tool-calling iterations allowed.",
+)
+ENVELOPE_BODY_PREFIXES = (
+    WAKE_ENVELOPE_BODY_PREFIXES
+    + PLAN_NOTICE_BODY_PREFIXES
+    + ITERATION_LIMIT_BODY_PREFIXES
+)
 
 
 def is_delivery_envelope_user_turn(message):

@@ -2132,6 +2132,52 @@ def _ensure_compressed_has_user_turn(original_messages: list, compressed: list) 
     })
 
 
+# ── Overflow-restart exhaustion tracking (t_8ec07b41, 2026-12-17) ──────
+# The overflow handler restarts the request after a compression pass and
+# comments "count compression restarts toward the retry limit" — but
+# ``retry_count`` (and ``TurnRetryState``) are re-initialized at the top of
+# EVERY API-call block in run_conversation, so that increment was dead
+# accounting: a session whose window stays empty death-looped at ~2.2s
+# cadence (ornith, 1,094 compression passes in 11 minutes). This counter
+# lives on the AGENT (turn-scoped, survives per-call resets) and terminates
+# the turn after MAX_CONSECUTIVE_ZERO_REMOVAL_RESTARTS consecutive
+# overflow restarts that removed zero messages. A restart that actually
+# removed messages resets the streak.
+
+_MAX_CONSECUTIVE_ZERO_REMOVAL_RESTARTS = 3
+_COMPRESSION_RESTART_ATTR = "_overflow_zero_removal_restart_streak"
+
+
+def compression_restart_exhausted(agent: Any) -> bool:
+    """Whether consecutive zero-removal overflow restarts have hit the cap."""
+    return (
+        getattr(agent, _COMPRESSION_RESTART_ATTR, 0)
+        >= _MAX_CONSECUTIVE_ZERO_REMOVAL_RESTARTS
+    )
+
+
+def record_compression_restart(agent: Any, *, removed_messages: int) -> bool:
+    """Record one overflow restart; True when the turn must now terminate.
+
+    A restart that removed messages resets the streak (real progress); one
+    that removed nothing advances it. The cap is small on purpose: a
+    deterministic compressor is cheap, but a window that stays empty across
+    four restarts is not going to open by itself — continuing only hammers
+    the provider and floods the status channel.
+    """
+    if removed_messages > 0:
+        setattr(agent, _COMPRESSION_RESTART_ATTR, 0)
+        return False
+    streak = getattr(agent, _COMPRESSION_RESTART_ATTR, 0) + 1
+    setattr(agent, _COMPRESSION_RESTART_ATTR, streak)
+    return streak >= _MAX_CONSECUTIVE_ZERO_REMOVAL_RESTARTS
+
+
+def reset_compression_restarts(agent: Any) -> None:
+    """Clear the streak (new turn / manual /compress / window reopened)."""
+    setattr(agent, _COMPRESSION_RESTART_ATTR, 0)
+
+
 _PENDING_CONTEXT_ENGINE_NOTIFICATION = (
     "_pending_context_engine_compression_notification"
 )

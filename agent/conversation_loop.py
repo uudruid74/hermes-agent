@@ -3887,6 +3887,12 @@ def run_conversation(
                     ):
                         compression_attempts = 0
                         _preflight_compression_blocked = False
+                        # The request fits again: a fresh pressure episode
+                        # gets a fresh overflow-restart budget (t_8ec07b41).
+                        from agent.conversation_compression import (
+                            reset_compression_restarts,
+                        )
+                        reset_compression_restarts(agent)
 
                     # Stash this response's canonical usage so the post-turn
                     # on_turn_complete() observation hook can forward it (the
@@ -5717,15 +5723,70 @@ def run_conversation(
                     # 35,031-token request against a 78,080 window, well under
                     # the 64,000 threshold, aborted the turn).  Retries remain
                     # bounded by max_compression_attempts below.
-                    _request_fits_now = _retry_after_compression(
-                        request_tokens=_post_request_tokens,
+                    # Provider-aware fit verdict (t_8ec07b41, 2026-12-17):
+                    # the provider JUST measured this request over the
+                    # window; the local estimate counts images at a flat
+                    # 1,500 tokens each and can read "fits" while the
+                    # provider disagrees — which death-looped ornith at
+                    # ~2.2s per retry (1,094 passes). The provider's number
+                    # is the authority when it reported one.
+                    from agent.turn_context import (
+                        overflow_retry_decides,
+                        parse_provider_request_tokens,
+                    )
+
+                    _provider_request_tokens = parse_provider_request_tokens(
+                        error_msg
+                    )
+                    _request_fits_now = overflow_retry_decides(
+                        provider_request_tokens=_provider_request_tokens,
                         context_length=old_ctx,
+                        local_request_estimate=_post_request_tokens,
                         orig_len=original_len,
                         new_len=len(messages),
-                        orig_tokens=original_tokens,
-                        new_tokens=new_tokens,
-                        context_limit_shrank=bool(new_ctx and new_ctx < old_ctx),
                     )
+
+                    # Bound zero-removal overflow restarts: retry_count is
+                    # re-initialized per API call, so the in-loop increment
+                    # can never terminate the turn. Track the streak on the
+                    # agent instead and terminate when it caps out.
+                    from agent.conversation_compression import (
+                        record_compression_restart,
+                        reset_compression_restarts,
+                    )
+                    if record_compression_restart(
+                        agent, removed_messages=original_len - len(messages)
+                    ):
+                        reset_compression_restarts(agent)
+                        agent._flush_status_buffer()
+                        agent._vprint(
+                            f"{agent.log_prefix}❌ Compression cannot reduce this request "
+                            f"(provider ~{_provider_request_tokens or _post_request_tokens:,} "
+                            f"tokens vs window {old_ctx:,}); stopping retries.",
+                            force=True,
+                        )
+                        logger.error(
+                            "%sContext overflow: %d consecutive zero-removal restarts — "
+                            "terminating turn (compaction loop guard).",
+                            agent.log_prefix,
+                            3,
+                        )
+                        agent._persist_session(messages, conversation_history)
+                        _final_response = (
+                            f"Context length exceeded (request ~{_provider_request_tokens or _post_request_tokens:,} "
+                            f"tokens vs window {old_ctx:,}) and compression cannot reduce it. "
+                            "Run /compress to force a summary, or /new to start fresh."
+                        )
+                        return {
+                            "final_response": _final_response,
+                            "messages": messages,
+                            "completed": False,
+                            "api_calls": api_call_count,
+                            "error": _final_response,
+                            "partial": True,
+                            "failed": True,
+                            "compression_exhausted": True,
+                        }
 
                     if _request_fits_now:
                         if len(messages) < original_len:

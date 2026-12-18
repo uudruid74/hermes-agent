@@ -255,6 +255,68 @@ def _compression_warrants_another_preflight_pass(
     )
 
 
+_PROVIDER_REQUEST_TOKENS_RE = None
+
+
+def parse_provider_request_tokens(error_msg: str) -> int:
+    """Extract the provider-reported request token count from an overflow
+    error message, e.g. 'request (66405 tokens) exceeds the available
+    context size (65536 tokens)'. Returns 0 when no number is present —
+    callers then fall back to the local estimate."""
+    import re
+
+    global _PROVIDER_REQUEST_TOKENS_RE
+    if _PROVIDER_REQUEST_TOKENS_RE is None:
+        _PROVIDER_REQUEST_TOKENS_RE = re.compile(
+            r"request\s*\((\d[\d,]*)\s*tokens?\)", re.IGNORECASE
+        )
+    match = _PROVIDER_REQUEST_TOKENS_RE.search(error_msg or "")
+    if not match:
+        return 0
+    return int(match.group(1).replace(",", ""))
+
+
+def overflow_retry_decides(
+    *,
+    provider_request_tokens: int,
+    context_length: int,
+    local_request_estimate: int,
+    orig_len: int,
+    new_len: int,
+) -> bool:
+    """Provider-aware fit verdict for the overflow handler's restart arm.
+
+    ``_retry_after_compression``'s "request fits now" arm trusts the LOCAL
+    token estimate. That estimate counts images at a flat 1,500 tokens each
+    while the provider counts them by their real vision budget — on
+    ornith's image-heavy session the local estimate read ~64.9k "fits"
+    while the provider had JUST measured 66,405 > 65,536, so the restart
+    arm fired on a number the provider had already refuted, and the turn
+    death-looped (1,094 passes, 2026-12-17 18:14).
+
+    When the provider just reported the request over the window and the
+    pass removed nothing, the local estimate is NOT evidence — require
+    either real message removal or a provider-measured request that fits.
+    A provider measurement of 0 (unavailable) falls back to the local
+    estimate exactly as before.
+    """
+    if provider_request_tokens > 0:
+        # The provider's measurement is the authority: it just rejected
+        # THIS request. Nothing removed → nothing changed the payload the
+        # provider rejected, so no retry on the local estimate's word.
+        if new_len < orig_len:
+            return True
+        return 0 < provider_request_tokens < context_length
+    return _retry_after_compression(
+        request_tokens=local_request_estimate,
+        context_length=context_length,
+        orig_len=orig_len,
+        new_len=new_len,
+        orig_tokens=0,
+        new_tokens=0,
+    )
+
+
 def _retry_after_compression(
     *,
     request_tokens: int,
