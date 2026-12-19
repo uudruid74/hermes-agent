@@ -1457,6 +1457,74 @@ def handoff_plan(
         )
 
 
+def _plan_dead_run_facts(
+    conn: sqlite3.Connection,
+    plan_id: str,
+    task: sqlite3.Row,
+) -> Optional[dict]:
+    """Classify a ``running`` plan's claim as dead (takeover facts) or live.
+
+    This is the *operator-side* twin of the dispatcher's liveness model in
+    ``kanban_db.detect_stale_running``: the two must never disagree about
+    what "running" means.  All three facts must say dead for a takeover:
+
+    1. **No fresh heartbeat** — ``last_heartbeat_at`` older than
+       ``_STALE_HEARTBEAT_GAP_SECONDS`` (or NULL).  A heartbeat inside the
+       gap means a worker is actively driving the turn.
+    2. **No pending wake** — when ``worker_pid`` is NULL the claim may be a
+       ``hermes send -t`` wake sitting in a busy agent's pickup window; the
+       same ``_wake_fired_at`` guard the dispatcher uses applies here, or a
+       double-fire race would hand the plan to two workers.
+    3. **No live worker PID** —``_pid_alive`` (zombie-aware) on the claim's
+       worker process.  A live process is never taken over even if its
+       heartbeat is stale; the dispatcher reclaims it on its own schedule.
+
+    Returns takeover facts for the audit trail when the run is dead, else
+    ``None`` when any liveness signal is present (caller must refuse).
+    """
+    from hermes_cli.kanban_db import (
+        WAKE_HEARTBEAT_MAX_STALE_SECONDS,
+        WAKE_PICKUP_MAX_AGE_SECONDS,
+        _STALE_HEARTBEAT_GAP_SECONDS,
+        _pid_alive,
+        _wake_fired_at,
+    )
+
+    now = int(time.time())
+    pid = task["worker_pid"]
+    run_id = task["current_run_id"]
+    hb = task["last_heartbeat_at"]
+    hb_age = (now - int(hb)) if hb is not None else None
+    # Fact 1 — fresh heartbeat means someone is driving this plan right now.
+    if hb_age is not None and hb_age < _STALE_HEARTBEAT_GAP_SECONDS:
+        return None
+    # Fact 2 — a wake inside its pickup/heartbeat window still owns the claim.
+    if pid is None:
+        wake_at = _wake_fired_at(conn, plan_id, run_id)
+        if wake_at is not None and (
+            (
+                hb_age is not None
+                and hb_age <= WAKE_HEARTBEAT_MAX_STALE_SECONDS
+            )
+            or (
+                hb_age is None
+                and (now - wake_at) <= WAKE_PICKUP_MAX_AGE_SECONDS
+            )
+        ):
+            return None
+    # No fresh heartbeat and no pending wake: only a live PID blocks now.
+    # (A dead PID with a stale heartbeat is exactly the orphaned-run shape
+    # continue exists to reset.)
+    if pid is not None and _pid_alive(int(pid)):
+        return None
+    return {
+        "run_id": int(run_id) if run_id else None,
+        "worker_pid": int(pid) if pid else None,
+        "last_heartbeat_at": int(hb) if hb is not None else None,
+        "heartbeat_age_seconds": int(hb_age) if hb_age is not None else None,
+    }
+
+
 def continue_plan(
     conn: sqlite3.Connection,
     key: ExecutionKey,
@@ -1465,7 +1533,21 @@ def continue_plan(
     actor: str,
     session_id: str,
 ) -> ExecutionBinding:
-    """Transfer an active Plan to the caller's agent and current session."""
+    """Transfer an active Plan to the caller's agent and current session.
+
+    Continue is the reset (Evan, 2026-12-19, bug
+    2026-12-19-plan-continue-refuses-running-but-unbound): a plan left in
+    ``running`` by a gateway restart (binding dead, worker gone) would
+    previously wedge forever because only ``manual``/``archived``/
+    ``blocked``/``attention`` were continuable.  Now a ``running`` plan is
+    taken over when — and only when — every liveness fact says the claim is
+    dead (dead worker PID, no fresh heartbeat, no pending wake; see
+    ``_plan_dead_run_facts``).  The dead run is closed as ``reclaimed``
+    inside this transaction, so the dispatcher never double-fires a wake
+    for a run this call has already reset.  A genuinely live worker
+    (fresh heartbeat, pending wake, or living PID) is still refused —
+    continue must not reach under a working claim.
+    """
     _validate_key(key)
     if not plan_id:
         raise ValueError("plan_id must not be empty")
@@ -1474,13 +1556,50 @@ def continue_plan(
     now = int(time.time())
     with write_txn(conn):
         task = _task_row(conn, plan_id)
+        from_status: str = task["status"]
+        if from_status == "running":
+            run_takeover = _plan_dead_run_facts(conn, plan_id, task)
+            if run_takeover is None:
+                raise InvalidTaskState(
+                    f"plan {plan_id} is running with a live claim — continue "
+                    "only takes over dead runs (dead worker pid, stale "
+                    "heartbeat, no pending wake)"
+                )
+            # Continue IS the reset: close the orphaned run and release the
+            # claim, then re-bind from 'manual'. Same reclaim shape the
+            # dispatcher's detect_stale_running uses, scoped to this plan.
+            from hermes_cli.kanban_db import _end_run
+
+            _end_run(
+                conn, plan_id,
+                outcome="reclaimed", status="reclaimed",
+                error=(
+                    "run orphaned (worker gone without terminal output); "
+                    "taken over by plan-continue"
+                ),
+                metadata=run_takeover,
+            )
+            conn.execute(
+                "UPDATE tasks SET status = 'manual', claim_lock = NULL, "
+                "claim_expires = NULL, worker_pid = NULL, "
+                "last_heartbeat_at = NULL, current_run_id = NULL "
+                "WHERE id = ? AND status = 'running'",
+                (plan_id,),
+            )
+            _append_event(
+                conn, plan_id, "reclaimed",
+                payload={**run_takeover, "via": "plan-continue", "actor": actor},
+                now=now,
+            )
         # ``attention`` is the parked state for a plan task whose turn ended
         # at the tool-call limit with no submission (park_plan_task). It is
         # the state this function restores: continue re-binds the plan and
-        # lands the task back in ``manual``.
-        if task["status"] not in ("manual", "archived", "blocked", "attention"):
+        # lands the task back in ``manual``.  ``running`` never reaches this
+        # gate live — the takeover branch above either reset it to 'manual'
+        # or raised.
+        if from_status not in ("manual", "archived", "blocked", "attention", "running"):
             raise InvalidTaskState(
-                f"plan {plan_id} cannot continue from status {task['status']}"
+                f"plan {plan_id} cannot continue from status {from_status}"
             )
         # D5 (t_cc772a4c): the authorization gate must not fail open.  A plan
         # carrying a durable authorization may only continue when that

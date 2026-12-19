@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import time
 
 import pytest
 
 from hermes_cli import execution_bindings as bindings
 from hermes_cli import kanban_db as kb
+
+# A PID that is alive on this host (this pytest process itself). Used by the
+# live-worker refusal tests: _pid_alive on our own pid is deterministically
+# True, so no sleeping subprocess is needed.
+_LIVE_PID = os.getpid()
 
 
 def _insert_task(
@@ -518,6 +525,145 @@ def test_plan_root_close_auto_commits_workspace_and_cleans_up(
         assert conn.execute(
             "SELECT status FROM tasks WHERE id='t_root'"
         ).fetchone()[0] == "done"
+
+
+def test_continue_running_dead_run_rebounds(
+    tmp_path, monkeypatch
+):
+    """Bug 2026-12-19-plan-continue-refuses-running-but-unbound: `continue`
+    IS the reset. A gateway restart leaves the plan row status=running with
+    a dead run (no binding, dead worker pid, stale heartbeat). Continue
+    must take over: close the orphaned run as reclaimed, release the claim,
+    re-bind to the caller, and land back in manual."""
+    with kb.connect(tmp_path / "kanban.db") as conn:
+        _insert_task(conn, "t_orphan", status="running", steps=("one", "two"),
+                     step_no=1)
+        # Orphaned-run shape (t_c2474c63 repro): worker gone, heartbeat stale.
+        conn.execute(
+            "UPDATE tasks SET worker_pid = NULL, last_heartbeat_at = 1, "
+            "current_run_id = 77, claim_lock = 'cl' WHERE id = 't_orphan'"
+        )
+        conn.execute(
+            "INSERT INTO task_runs (id, task_id, status, started_at, "
+            "claim_lock, last_heartbeat_at) "
+            "VALUES (77, 't_orphan', 'running', 1, 'cl', 1)"
+        )
+        conn.commit()
+
+        result = bindings.continue_plan(
+            conn, _key(), "t_orphan",
+            actor="Neo", session_id="session-2",
+        )
+
+        assert result.task_id == "t_orphan"
+        row = conn.execute(
+            "SELECT status, assignee, session_id, claim_lock, worker_pid, "
+            "current_run_id FROM tasks WHERE id='t_orphan'"
+        ).fetchone()
+        assert row["status"] == "manual"
+        assert row["assignee"] == "Neo"
+        assert row["session_id"] == "session-2"
+        assert row["claim_lock"] is None
+        assert row["worker_pid"] is None
+        assert row["current_run_id"] is None
+        # The orphaned run is closed, not left dangling for the dispatcher.
+        run = conn.execute(
+            "SELECT status, outcome FROM task_runs WHERE id=77"
+        ).fetchone()
+        assert run["status"] == "reclaimed"
+        assert run["outcome"] == "reclaimed"
+        # Audit trail: reclaimed event + plan-continued from running.
+        kinds = [r["kind"] for r in conn.execute(
+            "SELECT kind FROM task_events WHERE task_id='t_orphan' ORDER BY id"
+        ).fetchall()]
+        assert "reclaimed" in kinds
+        assert kinds[-1] == "plan-continued"
+        last = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id='t_orphan' "
+            "ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        assert json.loads(last["payload"])["from_status"] == "running"
+
+
+def test_continue_running_live_claim_refused(tmp_path, monkeypatch):
+    """A running plan with a LIVE claim is never taken over: fresh heartbeat
+    blocks even with a dead pid — continue must not reach under a working
+    worker; the dispatcher reclaims on its own schedule."""
+    with kb.connect(tmp_path / "kanban.db") as conn:
+        _insert_task(conn, "t_live", status="running")
+        fresh_hb = int(time.time()) - 30
+        conn.execute(
+            "UPDATE tasks SET worker_pid = NULL, last_heartbeat_at = ?, "
+            "current_run_id = 5 WHERE id = 't_live'",
+            (fresh_hb,),
+        )
+        conn.commit()
+
+        with pytest.raises(bindings.InvalidTaskState, match="live claim"):
+            bindings.continue_plan(
+                conn, _key(), "t_live",
+                actor="Neo", session_id="session-2",
+            )
+        # Refusal is non-destructive.
+        row = conn.execute(
+            "SELECT status, last_heartbeat_at FROM tasks WHERE id='t_live'"
+        ).fetchone()
+        assert row["status"] == "running"
+        assert row["last_heartbeat_at"] == fresh_hb
+
+
+def test_continue_running_live_pid_refused(tmp_path):
+    """A living worker process blocks takeover even with a stale heartbeat —
+    the pid check is the last liveness fact and it is authoritative."""
+    with kb.connect(tmp_path / "kanban.db") as conn:
+        _insert_task(conn, "t_alivepid", status="running")
+        conn.execute(
+            "UPDATE tasks SET worker_pid = ?, last_heartbeat_at = 1 "
+            "WHERE id = 't_alivepid'",
+            (_LIVE_PID,),
+        )
+        conn.commit()
+
+        with pytest.raises(bindings.InvalidTaskState, match="live claim"):
+            bindings.continue_plan(
+                conn, _key(), "t_alivepid",
+                actor="Neo", session_id="session-2",
+            )
+        assert conn.execute(
+            "SELECT status FROM tasks WHERE id='t_alivepid'"
+        ).fetchone()["status"] == "running"
+
+
+def test_continue_running_pending_wake_refused(tmp_path):
+    """A wake still inside its pickup window owns the claim (t_a801f1576
+    zombie-wake family): takeover would double-fire the wake next tick."""
+    with kb.connect(tmp_path / "kanban.db") as conn:
+        _insert_task(conn, "t_wake", status="running")
+        now = int(time.time())
+        conn.execute(
+            "UPDATE tasks SET worker_pid = NULL, last_heartbeat_at = NULL, "
+            "current_run_id = 9 WHERE id = 't_wake'"
+        )
+        conn.execute(
+            "INSERT INTO task_runs (id, task_id, status, started_at) "
+            "VALUES (9, 't_wake', 'running', ?)",
+            (now - 10,),
+        )
+        conn.execute(
+            "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
+            "VALUES ('t_wake', 9, 'wake_fired', '{}', ?)",
+            (now - 10,),
+        )
+        conn.commit()
+
+        with pytest.raises(bindings.InvalidTaskState, match="live claim"):
+            bindings.continue_plan(
+                conn, _key(), "t_wake",
+                actor="Neo", session_id="session-2",
+            )
+        assert conn.execute(
+            "SELECT status FROM tasks WHERE id='t_wake'"
+        ).fetchone()["status"] == "running"
 
 
 def test_plan_close_with_parent_restore_does_not_complete_side_effects(
