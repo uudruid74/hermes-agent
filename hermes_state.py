@@ -7819,6 +7819,70 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             # (the "ghost twin" / fabricated-timeline bug).
             _ts_content, _ts_prefix, _ts_calls = self._ts_harvest(conn, session_id)
 
+            # Resurrection fence (t_c2474c63, Evan 2026-12-19): capture the core
+            # identity of rows that were ALREADY compacted=1 BEFORE this
+            # transaction soft-archives anything. If such a row's byte-twin
+            # rides in `compacted_messages` (a scrambled live window feeding an
+            # archived slice back into the compaction — Zephyr 2026-12-19:
+            # 4 active copies of rows compacted weeks earlier, one of them a
+            # real user message the model then obeyed as a live turn), the
+            # insert below would re-emit it as active=1 and the no-duplicates
+            # DELETE could never touch it (that DELETE spans only the
+            # active=0+compacted=1 set). Cross-unit dedup is OFF for rewrite
+            # flows by design (t_4b1721cb — same-content different-clock LIVE
+            # pairs must survive), so this skip is deliberately scoped to the
+            # pre-existing compacted set: identity = (role, encoded content,
+            # tool_calls JSON), the same triple _insert_message_rows uses.
+            # The tail carried forward was active=1 pre-txn and is never in
+            # this set, so legitimate tail carry-forward is unaffected.
+            _compacted_cores: set = set()
+            _active_cores: set = set()
+            for row in conn.execute(
+                "SELECT role, content, tool_calls, active FROM messages "
+                "WHERE session_id = ? AND (compacted = 1 OR active = 1)",
+                (session_id,),
+            ):
+                _core = (row[0], row[1], row[2] or "")
+                if row[3]:
+                    _active_cores.add(_core)
+                else:
+                    _compacted_cores.add(_core)
+            _skipped_resurrected = 0
+            _filtered_messages: List[Dict[str, Any]] = []
+            for _msg in compacted_messages:
+                if not isinstance(_msg, dict):
+                    _filtered_messages.append(_msg)
+                    continue
+                _tc = _msg.get("tool_calls")
+                if isinstance(_tc, str):
+                    try:
+                        _tc = json.loads(_tc)
+                    except (json.JSONDecodeError, TypeError):
+                        _tc = []
+                _tc_json = json.dumps(_tc) if _tc else ""
+                _core = (
+                    _msg.get("role", "unknown"),
+                    self._encode_content(_msg.get("content")),
+                    _tc_json,
+                )
+                # Resurrected ONLY when the twin is compacted AND the row is
+                # NOT part of this session's live pre-txn window: a live row
+                # being restaged (restart-storm re-insert, tail carry-forward)
+                # keeps its active copy; a row whose ONLY durable twin is an
+                # archived copy is the Zephyr resurrection shape — dropped.
+                if _core in _compacted_cores and _core not in _active_cores:
+                    _skipped_resurrected += 1
+                    continue
+                _filtered_messages.append(_msg)
+            if _skipped_resurrected:
+                logger.warning(
+                    "archive_and_compact: dropped %d resurrected row(s) whose "
+                    "core identity matches rows already compacted=1 in "
+                    "session %s — the compaction input re-contained its own "
+                    "archived slice",
+                    _skipped_resurrected, session_id,
+                )
+
             # Soft-archive the live turns: active=0 hides them from the live
             # context load, compacted=1 marks them as "summarized away" (vs
             # rewind/undo's active=0+compacted=0, which means "user took it
@@ -7831,7 +7895,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 (session_id,),
             )
             ordered_messages = self._enforce_injection_timeline(
-                compacted_messages,
+                _filtered_messages,
                 (_ts_content, _ts_prefix, _ts_calls),
                 now_ts=time.time(),
             )

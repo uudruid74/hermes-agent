@@ -251,11 +251,35 @@ def test_prefetch_skipped_for_trivial_user_message():
 
 
 def test_prefetch_runs_for_substantive_user_message():
+    """Gate ON (default): prefetch runs, and the block rides the synthetic
+    memory_recall tool pair — NOT the user message's API copy (t_c2474c63)."""
     agent, mm = _agent_with_memory_manager()
     query = "what did we decide about the deploy pipeline?"
     ctx = _build(agent, user_message=query)
     mm.prefetch_all.assert_called_once_with(query)
+    # Tool-result path: stashed payload, blanked user-copy cache.
+    assert ctx.ext_prefetch_cache == ""
+    assert len(agent._turn_memory_tool_results) == 1
+    payload = agent._turn_memory_tool_results[0]
+    assert payload["tool_name"] == "memory_recall"
+    assert "REMEMBERED CONTEXT" in payload["content"]
+    assert payload["query"] == query
+
+
+def test_prefetch_gate_off_appends_to_user_copy():
+    """Gate OFF reproduces the pre-t_c2474c63 bytes: the block stays in
+    ext_prefetch_cache for compose_user_api_content to append to the user
+    message's API copy, nothing stashed."""
+    agent, mm = _agent_with_memory_manager()
+    query = "what did we decide about the deploy pipeline?"
+    with patch(
+        "hermes_cli.config.load_config_readonly",
+        return_value={"memory": {"inject_as_tool_result": False}},
+    ):
+        ctx = _build(agent, user_message=query)
+    mm.prefetch_all.assert_called_once_with(query)
     assert ctx.ext_prefetch_cache == "REMEMBERED CONTEXT"
+    assert agent._turn_memory_tool_results == []
 
 
 def test_turn_start_replaces_stale_parent_history_with_compression_child():

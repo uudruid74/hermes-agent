@@ -113,6 +113,89 @@ COMPACTION_DONE_STATUS = "✓ Context compaction complete — continuing turn...
 # so every later persist scan skips them.
 _DB_PERSISTED_MARKER = "_db_persisted"
 
+# Injector-pair identity (t_c2474c63): the synthetic pair the memory injector
+# splices after the current-turn user message — assistant row carrying a
+# tool_call whose id is `memory_recall_<turn-hash>_<n>` + the matching tool
+# row with the same tool_call_id (conversation_loop.py injection site).
+_MEMORY_RECALL_TOOL_NAME = "memory_recall"
+
+
+def _is_memory_recall_call_id(call_id: Any) -> bool:
+    """True when *call_id* matches the injector's `memory_recall_<hash>_<n>`
+    id shape. Strict prefix + structure: only the injector mints these."""
+    if not isinstance(call_id, str):
+        return False
+    rest = call_id[len(_MEMORY_RECALL_TOOL_NAME) + 1:]
+    return (
+        call_id.startswith(_MEMORY_RECALL_TOOL_NAME + "_")
+        and rest.count("_") >= 1
+        and all(part and part.isalnum() for part in rest.split("_"))
+    )
+
+
+def _memory_recall_pair_ids(messages: list) -> set:
+    """Collect the tool_call_ids of injector `memory_recall` pairs in *messages*.
+
+    Two sources qualify:
+    - an assistant row whose tool_calls name the `memory_recall` function with
+      an injector-shaped id (self-verifying identity), or
+    - a tool row whose tool_call_id alone is injector-shaped — ids are minted
+      ONLY by the injector (`memory_recall_<hash>_<n>`, hash hex, n decimal),
+      so an orphan tool row whose assistant half an earlier pass already
+      carried away is still purged here.
+    """
+    pair_ids: set = set()
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") == "assistant":
+            for call in msg.get("tool_calls") or []:
+                if not isinstance(call, dict):
+                    continue
+                fn = call.get("function") or {}
+                call_id = call.get("id")
+                if (
+                    fn.get("name") == _MEMORY_RECALL_TOOL_NAME
+                    and _is_memory_recall_call_id(call_id)
+                ):
+                    pair_ids.add(call_id)
+        elif msg.get("role") == "tool":
+            call_id = msg.get("tool_call_id")
+            if _is_memory_recall_call_id(call_id):
+                pair_ids.add(call_id)
+    return pair_ids
+
+
+def _strip_memory_recall_pairs(messages: list) -> list:
+    """Drop injector memory_recall pairs (both halves) from *messages*.
+
+    The recalled block is ephemeral context: re-derived fresh by the next
+    turn's injector. Letting it reach compaction makes the compressor persist
+    and summarize it as if it were conversation (t_c2474c63 — Gopher counted
+    572 synthetic rows in gopher's DB, 507 already compacted). Matched by
+    tool_call_id, not adjacency, so repair paths that separate the halves
+    still purge both. Non-dict rows pass through untouched.
+    """
+    pair_ids = _memory_recall_pair_ids(messages)
+    if not pair_ids:
+        return messages
+    stripped: list = []
+    for msg in messages:
+        if isinstance(msg, dict):
+            if msg.get("tool_call_id") in pair_ids:
+                continue
+            calls = msg.get("tool_calls")
+            if (
+                isinstance(calls, list)
+                and any(
+                    isinstance(c, dict) and c.get("id") in pair_ids
+                    for c in calls
+                )
+            ):
+                continue
+        stripped.append(msg)
+    return stripped
+
 
 def _without_persist_marker(msg: Any) -> Any:
     """Return *msg* without its persistence marker (for semantic compares)."""
@@ -2401,6 +2484,17 @@ def compress_context(
             check_compression_model_feasibility(agent)
             agent._compression_feasibility_checked = True
 
+    # Injector-pair purge (t_c2474c63, Evan 2026-12-19): the compressor must
+    # NEVER save the synthetic tool pairs the memory injector splices into
+    # live history (`memory_recall_<hash>_<n>` assistant tool-call row + its
+    # matching tool row, display_kind=hidden — conversation_loop.py). Left in,
+    # they are digested like ordinary history: summarized INTO the summary
+    # (a recall block's text becomes compaction-handoff "fact"), persisted
+    # as compacted rows, and re-emitted on later passes. Drop both halves
+    # from the compaction input by identity (tool_call_id match, not
+    # adjacency — replay/repair may separate them). The pair is ephemeral
+    # context, not conversation: the next turn's injector re-derives it.
+    messages = _strip_memory_recall_pairs(messages)
     _pre_msg_count = len(messages)
     # In-place compaction (config: compression.in_place, see #38763). When True,
     # this compaction rewrites the message list and refreshes the system prompt

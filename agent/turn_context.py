@@ -1447,6 +1447,34 @@ def build_turn_context(
         except Exception:
             pass
 
+    # ── Layer-1 prefetch through the tool-result gate (t_c2474c63, Fault 2) ──
+    # compose_user_api_content appends the prefetch block INTO the user
+    # message's API copy — recall bytes impersonating user text, the exact
+    # shape that let stale directives be read as live instructions
+    # (t_6fc6c9e0 fixed the ICARUS hook path; this is the memory-manager
+    # path Zephyr's holographic provider actually uses, 3,081 user rows
+    # carry it). With memory.inject_as_tool_result ON (the same gate the
+    # plugin payload honors, resolved above), route the block through the
+    # SAME synthetic assistant→tool pair the conversation loop already
+    # splices (agent._turn_memory_tool_results): tool-role content is
+    # definitionally non-command, and the pair is durable history, so the
+    # prompt-cache invariant holds (what turn N sends, turn N+1 replays).
+    # Gate OFF → no stash, and every downstream composition (prologue
+    # sidecar stamp here, request-build compose in conversation_loop)
+    # reproduces today's bytes byte-identically.
+    if _inject_as_tool_result and ext_prefetch_cache:
+        _prefetch_block = build_memory_context_block(ext_prefetch_cache)
+        if _prefetch_block:
+            agent._turn_memory_tool_results.append({
+                "tool_name": "memory_recall",
+                "query": (
+                    original_user_message
+                    if isinstance(original_user_message, str) else ""
+                ),
+                "content": _prefetch_block,
+            })
+            ext_prefetch_cache = ""
+
     # ── api_content sidecar: persist what you send ──
     # The prefetch/plugin context above is injected into the API copy of this
     # turn's user message, never into the stored content — so on the next
