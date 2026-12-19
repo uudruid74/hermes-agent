@@ -5123,6 +5123,39 @@ This compaction should PRIORITISE preserving all information related to the focu
     # Tail protection by token budget
     # ------------------------------------------------------------------
 
+    def _evict_protected_tail_pairs(
+        self,
+        messages: List[Dict[str, Any]],
+        tail_start: int,
+    ) -> tuple:
+        """Digest older tool pairs inside the protected tail (t_c2474c63).
+
+        The 0-chunk in-place path returns here when the tail anchor has
+        dragged the whole active turn into the "protected" region and the
+        middle is empty: without this eviction the pass returns a
+        prune-only transcript and the caller's zero-removal gate aborts,
+        so the over-window request can never shrink. Applies the same
+        rung Phase-4 uses on assembled tails — keep the newest
+        ``protect_last_n`` pairs verbatim, digest OLDER pairs in the tail
+        to one-line tool-trail digests — to the protected tail region and
+        returns ``(collapsed_messages, pair_count)`` or ``(None, 0)``
+        when there is nothing to digest.
+        """
+        from agent.internal_compression_fallback import collapse_tail_tool_pairs
+
+        if tail_start >= len(messages):
+            return None, 0
+        tail = messages[tail_start:]
+        call_rows = _tool_call_rows_by_id(messages[:tail_start])
+        collapsed_tail, n_pairs = collapse_tail_tool_pairs(
+            tail,
+            self.protect_last_n,
+            call_rows=call_rows,
+        )
+        if not n_pairs:
+            return None, 0
+        return messages[:tail_start] + collapsed_tail, n_pairs
+
     def _find_last_user_message_idx(
         self, messages: List[Dict[str, Any]], head_end: int
     ) -> int:
@@ -6652,6 +6685,26 @@ This compaction should PRIORITISE preserving all information related to the focu
             # the summary-abort path does for #57835): it came from a
             # handoff genuinely present in this transcript, which is
             # returned unchanged.
+            #
+            # t_c2474c63 (ornith 07:51:01): with the tail anchor dragging
+            # the cut back to the turn's user row, "empty middle" often
+            # means the ENTIRE active turn lives in the protected tail —
+            # 270/272 rows, tens of thousands of tokens of tool output —
+            # and returning the prune-only transcript here guarantees the
+            # caller's zero-removal gate aborts. A provider-measured
+            # over-window request must get ONE assembly attempt: run the
+            # tail tool-pair collapse over the protected tail (the same
+            # rung Phase-4 applies to assembled tails) so the older pairs
+            # become one-line digests, and return that. The commit-time
+            # provider-authority verdict decides whether it actually fits.
+            collapsed_out, _collapsed = self._evict_protected_tail_pairs(
+                messages, compress_end
+            )
+            if collapsed_out is not None and len(collapsed_out) < len(messages):
+                telemetry["failure_class"] = "empty_window_tail_collapsed"
+                telemetry["tail_pairs_collapsed"] = _collapsed
+                self._last_compression_savings_pct = 0.0
+                return collapsed_out
             telemetry["failure_class"] = "empty_post_handoff_window"
             self._record_ineffective_compression_verdict(
                 self._ineffective_compression_count + 1,

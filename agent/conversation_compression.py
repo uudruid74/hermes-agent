@@ -3300,7 +3300,27 @@ def compress_context(
                 system_prompt=getattr(agent, "_cached_system_prompt", None) or "",
                 tools=getattr(agent, "tools", None) or None,
             )
-            if _post_est > _ctx_len:
+            # t_c2474c63 (ornith 07:51:01): this abort fired BEFORE Phase-4
+            # assembly — meaning the tail tool-pair collapse rung
+            # (collapse_tail_tool_pairs, which digests OLDER tool pairs in
+            # the protected tail to one-line digests) and the summary never
+            # got a chance to shrink the payload. On ornith's
+            # anchor-dragged shape (last actionable user row at index 2 →
+            # 270/272 rows in the "protected" tail, empty middle) the
+            # prune-only result is identical-count BY CONSTRUCTION while
+            # the assembled output would still shrink materially. When the
+            # PROVIDER has measured this request over the window, this
+            # gate's rough-estimate "can't fit" conclusion is premature:
+            # fall through to summary/assembly and let the commit-time
+            # provider-authority verdict (below, with the same
+            # provider_request_tokens measurement) decide the real fit.
+            _provider_overrides_premature_abort = (
+                isinstance(provider_request_tokens, int)
+                and not isinstance(provider_request_tokens, bool)
+                and provider_request_tokens > 0
+                and provider_request_tokens > _ctx_len
+            )
+            if _post_est > _ctx_len and not _provider_overrides_premature_abort:
                 logger.error(
                     "Compression removed no messages and the request still "
                     "exceeds the window (session=%s): ~%s vs %s — aborting "
@@ -3322,6 +3342,14 @@ def compress_context(
                 )
                 _release_lock()
                 return messages, _existing_sp
+            if _provider_overrides_premature_abort:
+                logger.warning(
+                    "Zero-removal pass over the window by rough estimate, but "
+                    "the provider measured %s > %s (t_c2474c63): proceeding to "
+                    "summary/assembly so the tail collapse can shrink the "
+                    "payload — the commit-time provider verdict decides.",
+                    f"{provider_request_tokens:,}", f"{_ctx_len:,}",
+                )
 
 
         if not compressed:
