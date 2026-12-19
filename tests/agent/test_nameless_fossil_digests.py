@@ -146,3 +146,56 @@ class TestCompressorPurge:
         assert not _is_nameless_fossil_digest(named)
         purged, n = _purge_fossil_digests([named])
         assert n == 0 and purged == [named]
+
+    def test_9b_imitation_blob_is_evicted(self):
+        # The real garbage shape (ornith state.db 365794): ONE assistant
+        # message mixing named digest lines with 52 fabricated
+        # ``tool_call_id … — collapsed`` lines. The strict whole-content
+        # detector misses it (named first line defeats _tool_name_of); the
+        # embedded-line detector must evict the whole blob.
+        from agent.internal_compression_fallback import _purge_fossil_digests, _is_fossil_contaminated_blob
+
+        blob_lines = [
+            "[TOOL]: memory_recall: …asked me to verify the campaign feature — ok",
+            "[TOOL]: terminal: cd /home/ekl/x && grep -n 'rescueNearest' — exit 0",
+            "[TOOL]: read_file: /home/ekl/x/src/game.js — ok",
+        ]
+        for i in range(52):
+            # Degenerate ids: char loops (kkkk…, 1a1a…, 8y8y…), as observed.
+            blob_lines.append(f"[TOOL]: tool_call_id {'k' * 32} — collapsed")
+        blob = {"role": "assistant", "content": "\n".join(blob_lines)}
+        assert _is_fossil_contaminated_blob(blob)
+        purged, n = _purge_fossil_digests([blob])
+        assert n == 1 and purged == []
+
+    def test_few_embedded_fossils_not_evicted_conservative(self):
+        # One embedded fossil line alone (e.g. a user quoting the garbage
+        # back) is NOT evicted — the threshold is 2+.
+        from agent.internal_compression_fallback import _is_fossil_contaminated_blob
+
+        quote = {"role": "user", "content": "why did I see this?\n" + FOSSIL}
+        assert not _is_fossil_contaminated_blob(quote)
+        # And a wire-paired row is never touched regardless of content.
+        paired = {"role": "tool", "tool_call_id": "call_z", "content": FOSSIL + "\n" + FOSSIL}
+        assert not _is_fossil_contaminated_blob(paired)
+
+    def test_purged_blob_leaves_no_fossil_lines_active(self):
+        # Card acceptance, blob shape: after the purge, no surviving message
+        # contains the embedded fossil line pattern.
+        import re as _re
+
+        from agent.internal_compression_fallback import _purge_fossil_digests
+
+        messages = [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "[TOOL]: terminal: ls — ok\n[TOOL]: tool_call_id kkkk — collapsed\n[TOOL]: tool_call_id 1a1a — collapsed"},
+            {"role": "assistant", "content": "[TOOL]: read_file: f — ok"},  # clean named digest
+            {"role": "user", "content": "continue"},
+        ]
+        purged, n = _purge_fossil_digests(messages)
+        assert n == 1
+        pat = _re.compile(r"^\[TOOL\]: tool_call_id \S+ — collapsed\s*$", _re.MULTILINE)
+        for r in purged:
+            content = r.get("content")
+            if isinstance(content, str):
+                assert not pat.search(content), content

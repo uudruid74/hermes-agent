@@ -3617,7 +3617,9 @@ def _purge_fossil_digests(
     purged: list[dict[str, Any]] = []
     count = 0
     for m in messages:
-        if isinstance(m, dict) and _is_nameless_fossil_digest(m):
+        if isinstance(m, dict) and (
+            _is_nameless_fossil_digest(m) or _is_fossil_contaminated_blob(m)
+        ):
             count += 1
             continue
         purged.append(m)
@@ -3659,6 +3661,34 @@ def _is_nameless_fossil_digest(message: dict[str, Any]) -> bool:
 _NAMELESS_FOSSIL_RE = re.compile(
     r"^\[TOOL\]: tool_call_id \S+ — collapsed$"
 )
+
+# Inside a multi-line message blob: any digest-style line carrying the raw
+# ``tool_call_id <opaque>`` fallback shape.
+_EMBEDDED_FOSSIL_RE = re.compile(
+    r"^\[TOOL\]: tool_call_id \S+ — collapsed\s*$", re.MULTILINE
+)
+
+
+def _is_fossil_contaminated_blob(message: dict[str, Any]) -> bool:
+    """True for a multi-line text blob containing embedded fossil lines.
+
+    t_e8767525 followup: the 9B imitation produced a single assistant
+    message (ornith state.db row 365794) whose content mixes named digest
+    lines with ~50 fabricated ``[TOOL]: tool_call_id <degenerate-id> —
+    collapsed`` lines. The strict single-line detector above returns False
+    because the named first line defeats ``_tool_name_of``; the embedded
+    fossils ride along into every later prompt. No real emitters can
+    produce that line anymore (named or dropped at render time), so two
+    or more embedded fossil lines identify the whole blob as fabricated —
+    evict it. One embedded line alone does not evict (conservative: could
+    be a user quoting the garbage back; a single line is not the 9B loop).
+    """
+    if message.get("tool_call_id") or message.get("tool_calls"):
+        return False
+    content = message.get("content")
+    if not isinstance(content, str):
+        return False
+    return len(_EMBEDDED_FOSSIL_RE.findall(content)) >= 2
 
 
 def _outcome_of(content: Any) -> tuple[str, str]:
