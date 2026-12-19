@@ -283,6 +283,8 @@ def overflow_retry_decides(
     local_request_estimate: int,
     orig_len: int,
     new_len: int,
+    orig_tokens: int = 0,
+    new_tokens: int = 0,
 ) -> bool:
     """Provider-aware fit verdict for the overflow handler's restart arm.
 
@@ -299,6 +301,17 @@ def overflow_retry_decides(
     either real message removal or a provider-measured request that fits.
     A provider measurement of 0 (unavailable) falls back to the local
     estimate exactly as before.
+
+    t_c2474c63 third arm: a prune-only pass that removes ZERO messages but
+    materially shrank the request CONTENT still changes the payload the
+    provider will measure (ornith 05:51: the pass pruned 1,236 rough
+    tokens of old tool results; the provider had measured 65,892 — 357
+    over the 65,536 window — and the zero-removal arm killed the turn
+    without ever re-measuring). When the ROUGH token delta removed exceeds
+    the provider's over-by amount, the post-pass request plausibly fits
+    and one bounded retry lets the provider settle it for real. If it
+    still overflows, the next pass fails the same check and the
+    compression_attempts cap ends the turn as before — bounded either way.
     """
     if provider_request_tokens > 0:
         # The provider's measurement is the authority: it just rejected
@@ -306,14 +319,30 @@ def overflow_retry_decides(
         # provider rejected, so no retry on the local estimate's word.
         if new_len < orig_len:
             return True
-        return 0 < provider_request_tokens < context_length
+        if 0 < provider_request_tokens < context_length:
+            return True
+        # t_c2474c63: content-shrink arm (see docstring). Rough message
+        # delta vs the provider's measured overage; both numbers are
+        # estimates of different units, so require a clear margin —
+        # delta must exceed the overage by 2x before spending a retry.
+        if (
+            orig_tokens > 0
+            and new_tokens > 0
+            and orig_tokens > new_tokens
+            and provider_request_tokens > context_length
+        ):
+            _over_by = provider_request_tokens - context_length
+            _rough_removed = orig_tokens - new_tokens
+            if _rough_removed > 2 * _over_by:
+                return True
+        return False
     return _retry_after_compression(
         request_tokens=local_request_estimate,
         context_length=context_length,
         orig_len=orig_len,
         new_len=new_len,
-        orig_tokens=0,
-        new_tokens=0,
+        orig_tokens=orig_tokens,
+        new_tokens=new_tokens,
     )
 
 

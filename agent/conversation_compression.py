@@ -2339,6 +2339,7 @@ def compress_context(
     force: bool = False,
     defer_context_engine_notification: bool = False,
     commit_fence: Optional[CompressionCommitFence] = None,
+    provider_request_tokens: Optional[int] = None,
 ) -> Tuple[list, str]:
     """Compress conversation context and split the session in SQLite.
 
@@ -2361,6 +2362,14 @@ def compress_context(
         commit_fence: Optional cooperative fence for executor callers that
             may time out. It prevents a late worker from mutating session state
             after its caller has moved on.
+        provider_request_tokens: (t_c2474c63) The token count the PROVIDER
+            just measured for the request it rejected (parsed from the
+            overflow 400), when this compression is an overflow-recovery
+            pass. The rough local estimate undercounts the real request
+            (ornith 05:51: rough read 64,295 < 65,535 → "fits"; the
+            provider had JUST measured 65,892 > 65,536) — on a recovery
+            pass the provider's measurement is the authority for the
+            commit-time fit verdict, not the estimate.
 
     Returns:
         ``(compressed_messages, new_system_prompt)`` tuple.  When
@@ -3815,18 +3824,41 @@ def compress_context(
         _ctx_len_commit = getattr(
             agent.context_compressor, "context_length", None
         )
+        # t_c2474c63: on an overflow-recovery pass the PROVIDER just measured
+        # this request over the window. The rough estimate undercounts (it
+        # missed ~1,600 tokens on ornith 05:51), so when a provider
+        # measurement is in hand it is the authority: the fit verdict uses
+        # max(estimate, provider) — a pass the provider would still reject is
+        # a failed pass, regardless of what the estimate says.
+        _provider_authority = (
+            isinstance(provider_request_tokens, int)
+            and not isinstance(provider_request_tokens, bool)
+            and provider_request_tokens > 0
+            and isinstance(_ctx_len_commit, int)
+            and not isinstance(_ctx_len_commit, bool)
+            and _ctx_len_commit > 0
+        )
+        _fit_reference_tokens = max(
+            _compressed_est,
+            provider_request_tokens or 0,
+        ) if _provider_authority else _compressed_est
         _request_over_window = (
             isinstance(_ctx_len_commit, int)
             and not isinstance(_ctx_len_commit, bool)
             and _ctx_len_commit > 0
-            and _compressed_est > _ctx_len_commit
+            and _fit_reference_tokens > _ctx_len_commit
         )
         if _request_over_window:
             logger.error(
                 "Compression ran but the assembled request still exceeds the "
-                "window (session=%s): ~%s vs %s. Not reporting success.",
+                "window (session=%s): ~%s%s vs %s. Not reporting success.",
                 agent.session_id or "none",
                 f"{_compressed_est:,}",
+                (
+                    f" (provider measured {provider_request_tokens:,})"
+                    if _provider_authority
+                    else ""
+                ),
                 f"{agent.context_compressor.context_length:,}",
             )
         agent.context_compressor.last_prompt_tokens = -1

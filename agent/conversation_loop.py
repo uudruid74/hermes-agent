@@ -5304,6 +5304,9 @@ def run_conversation(
                     _overflow_input = messages
                     # Option A (LCM issue 441): overhead-aware request size so recovery arms on the
                     # true request (msgs + tools + system), not the tool-blind message count.
+                    # (No provider token measurement in the 413 path — the
+                    # provider reported a byte cap, not a token count; the
+                    # provider_request_tokens verdict is the overflow-arm's.)
                     messages, active_system_prompt = agent._compress_context(
                         messages, system_message,
                         approx_tokens=estimate_request_tokens_rough(api_messages, tools=agent.tools or None),
@@ -5744,6 +5747,8 @@ def run_conversation(
                         local_request_estimate=_post_request_tokens,
                         orig_len=original_len,
                         new_len=len(messages),
+                        orig_tokens=original_tokens,
+                        new_tokens=new_tokens,
                     )
 
                     # Bound zero-removal overflow restarts: retry_count is

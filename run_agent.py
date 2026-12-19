@@ -7229,6 +7229,7 @@ class AIAgent:
         force: bool = False,
         defer_context_engine_notification: bool = False,
         commit_fence=None,
+        provider_request_tokens: int = None,
     ) -> tuple:
         """Forwarder — see ``agent.conversation_compression.compress_context``.
 
@@ -7296,6 +7297,7 @@ class AIAgent:
                         defer_context_engine_notification
                     ),
                     commit_fence=fence,
+                    provider_request_tokens=provider_request_tokens,
                 )
 
             # Callers that already own a progress-aware wait (gateway session
