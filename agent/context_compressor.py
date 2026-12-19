@@ -3451,6 +3451,12 @@ class ContextCompressor(ContextEngine):
         # pulls in heavy transitive imports we don't want at module load.
         from agent.agent_runtime_helpers import strip_think_blocks
 
+        # t_e8767525: fossil ``tool_call_id … — collapsed`` lines reaching
+        # the summarizer come back VERBATIM in the persisted summary,
+        # re-prefixed with a new role label (ornith 365856). Strip them
+        # from every serialized turn before the aux model can echo them.
+        from agent.internal_compression_fallback import strip_fossil_lines
+
         parts = []
         for msg in turns:
             role = msg.get("role", "unknown")
@@ -3473,6 +3479,7 @@ class ContextCompressor(ContextEngine):
                 content = "\n".join(text_parts)
             content = _redact_compaction_text(content or "")
             content = _MEDIA_DIRECTIVE_RE.sub("[media attachment]", content)
+            content, _fossil_stripped = strip_fossil_lines(content or "")
             # Strip inline reasoning blocks (<think>, <reasoning>, etc.) from
             # assistant content before it reaches the summarizer. Reasoning
             # traces are transient scratch work — feeding them to the aux

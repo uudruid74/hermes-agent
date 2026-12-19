@@ -3617,9 +3617,26 @@ def _purge_fossil_digests(
     purged: list[dict[str, Any]] = []
     count = 0
     for m in messages:
-        if isinstance(m, dict) and (
-            _is_nameless_fossil_digest(m) or _is_fossil_contaminated_blob(m)
-        ):
+        if not isinstance(m, dict):
+            purged.append(m)
+            continue
+        if _is_nameless_fossil_digest(m):
+            count += 1
+            continue
+        if _is_fossil_contaminated_blob(m):
+            # Compaction summaries are the session's only handoff — most of
+            # the row is legit context (ornith 365931: 30 fossil lines, 68%
+            # legit). Strip the fossil lines in place instead of evicting;
+            # every other contaminated blob is fabricated imitation and is
+            # evicted whole.
+            content = m.get("content")
+            if (
+                isinstance(content, str)
+                and content.lstrip().startswith("[CONTEXT WINDOW COMPRESSED]")
+            ):
+                stripped, _ = strip_fossil_lines(content)
+                purged.append({**m, "content": stripped})
+                continue
             count += 1
             continue
         purged.append(m)
@@ -3663,10 +3680,33 @@ _NAMELESS_FOSSIL_RE = re.compile(
 )
 
 # Inside a multi-line message blob: any digest-style line carrying the raw
-# ``tool_call_id <opaque>`` fallback shape.
+# ``tool_call_id <opaque>`` fallback shape. Role prefix varies: the raw
+# shape is ``[TOOL]: …`` but summary re-renders re-emit the lines with any
+# role label and a trailing timestamp (ornith 365856:
+# ``[ASSISTANT]: tool_call_id kkkk… — collapsed (07:44:57)``) — the
+# emitter prefix and the timestamp are both optional variants.
 _EMBEDDED_FOSSIL_RE = re.compile(
-    r"^\[TOOL\]: tool_call_id \S+ — collapsed\s*$", re.MULTILINE
+    r"^\[(?:TOOL|ASSISTANT|USER|SYSTEM)\]: tool_call_id \S+ — collapsed(?: \(\d{2}:\d{2}:\d{2}\))?\s*$",
+    re.MULTILINE,
 )
+
+
+def strip_fossil_lines(text: str) -> tuple[str, int]:
+    """Remove embedded fossil digest lines from a text blob.
+
+    Used by the summary serializer: fossil lines that reach the summarizer
+    come back VERBATIM in the persisted summary (the aux model echoes them),
+    re-prefixed with a new role label — so the only durable fix is to keep
+    them out of the summarizer's input entirely.
+    """
+    if "tool_call_id " not in text:
+        return text, 0
+    stripped = _EMBEDDED_FOSSIL_RE.sub("", text)
+    count = len(_EMBEDDED_FOSSIL_RE.findall(text))
+    if count:
+        # Drop now-empty leading/trailing lines the removal left behind.
+        stripped = re.sub(r"\n{3,}", "\n\n", stripped).strip("\n")
+    return stripped, count
 
 
 def _is_fossil_contaminated_blob(message: dict[str, Any]) -> bool:
@@ -3680,8 +3720,10 @@ def _is_fossil_contaminated_blob(message: dict[str, Any]) -> bool:
     fossils ride along into every later prompt. No real emitters can
     produce that line anymore (named or dropped at render time), so two
     or more embedded fossil lines identify the whole blob as fabricated —
-    evict it. One embedded line alone does not evict (conservative: could
-    be a user quoting the garbage back; a single line is not the 9B loop).
+    evict it (compaction summaries excepted: they are stripped in place by
+    ``_purge_fossil_digests`` — see there). One embedded line alone does
+    not evict (conservative: could be a user quoting the garbage back; a
+    single line is not the 9B loop).
     """
     if message.get("tool_call_id") or message.get("tool_calls"):
         return False

@@ -199,3 +199,56 @@ class TestCompressorPurge:
             content = r.get("content")
             if isinstance(content, str):
                 assert not pat.search(content), content
+
+    def test_summary_reprefix_fossils_are_contaminated(self):
+        # The mutated shape (ornith 365931): the summary row re-emits the
+        # lines with a NEW role prefix and timestamp —
+        # ``[ASSISTANT]: tool_call_id … — collapsed (07:44:57)``. The
+        # [TOOL]-only regex missed it entirely.
+        from agent.internal_compression_fallback import _is_fossil_contaminated_blob
+
+        summary = "[CONTEXT WINDOW COMPRESSED]\n\nGoal: port the game\n" + "\n".join(
+            f"[ASSISTANT]: tool_call_id {'k' * 32} — collapsed (07:44:57)" for _ in range(30)
+        )
+        assert _is_fossil_contaminated_blob({"role": "user", "content": summary})
+
+    def test_contaminated_summary_is_stripped_not_evicted(self):
+        # A compaction summary is the session's only handoff — evicting it
+        # loses the goal/plan. Contaminated summary rows get the fossil
+        # lines stripped IN PLACE; ordinary contaminated blobs are evicted.
+        from agent.internal_compression_fallback import _purge_fossil_digests
+
+        summary = (
+            "[CONTEXT WINDOW COMPRESSED]\n\nGoal: port the game\n\n"
+            "[ASSISTANT]: terminal: ran build — exit 0 (07:44:00)\n"
+            + "\n".join(f"[ASSISTANT]: tool_call_id {'k' * 32} — collapsed (07:44:57)" for _ in range(30))
+            + "\n\n[END OF PRIOR CONTEXT SUMMARY]"
+        )
+        blob = "[TOOL]: terminal: ls — ok\n" + "\n".join(
+            "[TOOL]: tool_call_id kkkk — collapsed" for _ in range(5)
+        )
+        purged, n = _purge_fossil_digests([
+            {"role": "user", "content": summary},
+            {"role": "assistant", "content": blob},
+        ])
+        # Only the ordinary blob counts as evicted.
+        assert n == 1
+        kept = purged[0]["content"]
+        assert "[CONTEXT WINDOW COMPRESSED]" in kept
+        assert "Goal: port the game" in kept
+        assert "[END OF PRIOR CONTEXT SUMMARY]" in kept
+        assert "tool_call_id" not in kept
+        assert len(purged) == 1
+
+    def test_serializer_strips_fossil_lines_before_summarizer(self):
+        # Emitter fix: _serialize_for_summary must not feed fossil lines to
+        # the summarizer — they come back verbatim, re-prefixed, and get
+        # persisted (ornith 365856).
+        c = ContextCompressor(model="test/model", quiet_mode=True)
+        turns = [
+            {"role": "user", "content": "fix the bug"},
+            {"role": "assistant", "content": "[TOOL]: terminal: ls — ok\n[TOOL]: tool_call_id kkkk — collapsed\n[TOOL]: tool_call_id 1a1a — collapsed"},
+        ]
+        serialized = c._serialize_for_summary(turns)
+        assert "tool_call_id" not in serialized
+        assert "[TOOL]: terminal: ls — ok" in serialized
