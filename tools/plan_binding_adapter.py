@@ -2365,6 +2365,40 @@ def cmd_remind(agent, task_id: Optional[str] = None) -> str:
 
     denials = _eb.plan_step_denials(conn, task_id)
     results = _eb.plan_step_results(conn, task_id)
+    if task["status"] == "attention":
+        # PARKED, not closed (t_a925d82f, 2026-12-19): `attention` is
+        # PLAN_PARK_STATUS — a live plan held for a pending clarify /
+        # tool-limit ask, restored by answering that ask. Rendering it as
+        # "closed, not active" taught every agent that asked `plan remind`
+        # to stop investigating. (Evan, 2026-12-19: this false-closed
+        # message is how t_a925d82f itself sat forgotten for weeks.)
+        lines.append(f"Status: {task['status']} — this plan is PARKED, not closed.")
+        flag = _eb.get_clarify_flag(conn, task_id)
+        if flag is not None:
+            kind = str(flag.get("kind") or "needs_clarify")
+            step_no = flag.get("step")
+            lines.append(
+                f"A pending {kind} ask from the worker is parked at "
+                f"Step {step_no}: answer it with `plan review` and a "
+                "`response`, which releases the park and the worker "
+                "resumes on its binding."
+            )
+        else:
+            lines.append(
+                "The plan is held for review or a pending ask. Check for "
+                "a pending step with `plan review` — answering it "
+                "releases the park."
+            )
+        if steps:
+            lines.append(f"Parked step is: {steps[-1]}")
+        lines.append("")
+        lines.append(
+            "This is NOT a closed plan — do not `plan repeat` or "
+            "`plan archive` unless you intend to end it. Resume by "
+            "answering the pending ask (or `plan continue " + task_id + "` "
+            "if the worker's session is gone)."
+        )
+        return "\n".join(lines)
     if task["status"] not in {"manual", "running"}:
         lines.append(f"Status: {task['status']} — this plan is closed, not active.")
         if task["status"] == "done" and steps:

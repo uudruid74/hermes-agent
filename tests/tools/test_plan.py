@@ -242,3 +242,56 @@ def test_remind_returns_requested_task_status(monkeypatch):
     assert "Task: Status check" in result
     assert "Status: blocked" in result
     assert "closed, not active" in result
+
+
+def test_remind_renders_parked_plan_as_attention_not_closed(monkeypatch):
+    # t_a925d82f (2026-12-19): status=attention is PLAN_PARK_STATUS — a live
+    # plan held for a pending clarify/tool-limit ask — and the closed-plan
+    # guard used to render it as "closed, not active", which told every
+    # asking agent to stop investigating. The parked wording must never
+    # contain the closed string, and must name the resume channel.
+    conn = _plan_db()
+    conn.execute(
+        """INSERT INTO tasks
+           (id, title, status, assignee, created_at, task_steps, task_stepno,
+            task_goal, board)
+           VALUES ('t_parked', 'Parked work', 'attention', 'neo', 1,
+                   '[\"Step one\"]', 1, 'Wait for ask answer', 'default')"""
+    )
+    conn.commit()
+    monkeypatch.setattr(plan, "_get_kanban_db", lambda board=None: conn)
+
+    result = plan._cmd_remind(_UnavailableAgent(), "t_parked")
+
+    assert "Task: Parked work" in result
+    assert "Status: attention" in result
+    assert "PARKED, not closed" in result
+    assert "closed, not active" not in result
+    assert "Parked step is: Step one" in result
+    # Resume channel named in both the falsy-flag and no-flag shapes.
+    assert "releases the park" in result or "releases the park and the worker" in result
+
+
+def test_remind_parked_plan_with_pending_ask_names_review_response(monkeypatch):
+    # When the park carries a clarify flag, remind must name the exact
+    # resume action: answer via `plan review` with a `response`.
+    conn = _plan_db()
+    conn.execute(
+        """INSERT INTO tasks
+           (id, title, status, assignee, created_at, task_steps, task_stepno,
+            task_goal, board, clarify_flag)
+           VALUES ('t_parked2', 'Parked with ask', 'attention', 'neo', 1,
+                   '[\"Step one\"]', 1, 'Await answer', 'default',
+                   '{\"kind\": \"tool_limit_hit\", \"step\": 1}')"""
+    )
+    conn.commit()
+    monkeypatch.setattr(plan, "_get_kanban_db", lambda board=None: conn)
+
+    result = plan._cmd_remind(_UnavailableAgent(), "t_parked2")
+
+    assert "PARKED, not closed" in result
+    assert "closed, not active" not in result
+    assert "tool_limit_hit" in result
+    assert "Step 1" in result
+    assert "`plan review`" in result
+    assert "`response`" in result
