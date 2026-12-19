@@ -1309,6 +1309,11 @@ def collapse_tail_tool_pairs(
         keep_pairs = 0
     if not tail_rows:
         return tail_rows, []
+    # t_e8767525: a fossil digest row is unitless (no tool_call_id, no
+    # tool_calls) — the unit scan below would silently pass it through to
+    # the output verbatim. Evict at entry so the collapse pass can never
+    # emit or carry one.
+    tail_rows, _ = _purge_fossil_digests(tail_rows)
     call_rows = call_rows or {}
 
     # Units: one per tool_call id. Ordered by first row in the tail.
@@ -1358,6 +1363,12 @@ def collapse_tail_tool_pairs(
     # Render one digest line per collapsed pair (the t_490b92fc format,
     # 1:1 — the fusion pass over a single occurrence is one line).
     digest_for: dict[str, str] = {}
+    # t_e8767525 bug 1: pairs whose digest line cannot be named. The old
+    # fallback emitted ``tool_call_id <id> — collapsed`` — a nameless,
+    # imitable, never-recoverable context row (the observed 9B imitation
+    # loop). Instead: drop the row entirely; an opaque id is worse than
+    # nothing (Evan, t_e8767525).
+    droppable_cids: set[str] = set()
     for cid in ordered:
         if cid in keep:
             continue
@@ -1370,16 +1381,54 @@ def collapse_tail_tool_pairs(
                 render_rows = [call_row] + render_rows
         occurrences = _tool_trail_scan(render_rows, start_index=0)
         lines = _tool_trail_lines(occurrences)
-        digest_for[cid] = (
-            lines[0].text
-            if lines
-            else f"{_TRAIL_DIGEST_PREFIX}tool_call_id {cid} — collapsed"
+        if lines:
+            digest_for[cid] = lines[0].text
+            continue
+        # Nameless-fallback path: the pair's call row is gone (compacted
+        # away) or the renderer produced nothing. Try to recover the tool
+        # name from the result row itself (live tool rows carry tool_name;
+        # get_messages preserves it via SELECT *) and re-render a full
+        # digest line from a synthesized call row.
+        result_row = next(
+            (
+                r
+                for r in render_rows
+                if r.get("role") == "tool" and not is_trail_digest_message(r)
+            ),
+            None,
         )
+        tool_name = _tool_name_of(result_row) if result_row is not None else None
+        if tool_name is None:
+            droppable_cids.add(cid)
+            continue
+        synthesized = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": cid,
+                    "type": "function",
+                    "function": {"name": tool_name, "arguments": "{}"},
+                }
+            ],
+        }
+        occurrences = _tool_trail_scan([synthesized, result_row], start_index=0)  # type: ignore[list-item]
+        lines = _tool_trail_lines(occurrences)
+        if lines:
+            digest_for[cid] = lines[0].text
+        else:
+            # Even with a name the renderer produced nothing; degrade to a
+            # NAMED short line, never the nameless id form.
+            digest_for[cid] = f"{_TRAIL_DIGEST_PREFIX}{tool_name} — collapsed"
 
     # Assemble: visible rows and kept units pass through byte-identical;
     # each collapsed pair's rows collapse to one digest at its first row.
+    # Unnameable pairs (droppable_cids) are dropped entirely — no
+    # replacement row of any kind is emitted.
     first_row_cid: dict[int, str] = {}
     for cid in ordered:
+        if cid in droppable_cids:
+            continue
         offset = unit_order[cid]
         first_row_cid.setdefault(offset, cid)
 
@@ -3529,6 +3578,89 @@ def _tail_clip(text: str, cap: int = 120) -> str:
     return "…" + text[-cap:]
 
 
+def _tool_name_of(message: dict[str, Any], *, digest: bool = False) -> str | None:
+    """Recover the tool name from a tool RESULT row.
+
+    Live tool rows (tool_dispatch_helpers) carry ``tool_name``; rows persisted
+    through get_messages keep it (SELECT *). Legacy/synthesized rows may not.
+    With ``digest=True`` (checking a rendered digest row) content-based
+    recovery is RISKY: every digest already starts with ``[TOOL]: `` and would
+    parse as the name "TOOL" — only an explicit ``tool_name`` field counts.
+    """
+    name = message.get("tool_name")
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    if digest:
+        return None
+    content = message.get("content")
+    if isinstance(content, str):
+        m = re.match(r"^\[(\w[\w .-]*)\]", content.strip())
+        if m:
+            return m.group(1).strip()
+    return None
+
+
+def _purge_fossil_digests(
+    messages: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Evict pre-existing nameless ``tool_call_id <id> — collapsed`` rows.
+
+    The t_e8767525 bug 1 fallback embedded raw tool_call_ids into active
+    context; rows persisted that way are nameless digests whose tool name can
+    never be recovered, so no later collapse pass can re-render them. Carrying
+    them forward is pure garbage: imitable (the observed 9B imitation loop),
+    invisible to pairing, and immortal. Evan (t_e8767525 comment 3540): the
+    compressor must clear this trash on its next pass.
+
+    Returns (purged_messages, purged_count).
+    """
+    purged: list[dict[str, Any]] = []
+    count = 0
+    for m in messages:
+        if isinstance(m, dict) and _is_nameless_fossil_digest(m):
+            count += 1
+            continue
+        purged.append(m)
+    return purged, count
+
+
+def _is_nameless_fossil_digest(message: dict[str, Any]) -> bool:
+    """True for a digest row whose rendered line is the opaque id fallback.
+
+    Strict shape: ``[TOOL]: tool_call_id <opaque-id> — collapsed`` and nothing
+    else. Named digests (``[TOOL]: <tool>: …`` / ``— collapsed`` with a tool
+    name) are legitimate trail history and are NOT purged.
+
+    Accepts both persisted wire shapes: the raw digest row (``role=tool``,
+    no tool_call_id) and the belt-rewritten narration row (``role=assistant``
+    — ``repair_message_sequence`` rewrites digests in place and the rewrite
+    is persisted; ornith's t_e8767525 garbage includes assistant-role
+    fossils). Wire-paired rows (``tool_call_id`` field or ``tool_calls``
+    present) are never touched — removing those would orphan their call
+    pairs. A genuine assistant turn would have to consist of exactly the
+    fossil line to false-positive here; that only happens when it is
+    quoting the garbage, and evicting the quote is acceptable.
+    """
+    if message.get("role") not in ("tool", "assistant"):
+        return False
+    if message.get("tool_call_id") or message.get("tool_calls"):
+        return False
+    content = message.get("content")
+    if not isinstance(content, str):
+        return False
+    if not content.startswith(_TRAIL_DIGEST_PREFIX):
+        return False
+    name = _tool_name_of(message, digest=True)
+    if name is not None:
+        return False
+    return bool(_NAMELESS_FOSSIL_RE.fullmatch(content.strip()))
+
+
+_NAMELESS_FOSSIL_RE = re.compile(
+    r"^\[TOOL\]: tool_call_id \S+ — collapsed$"
+)
+
+
 def _outcome_of(content: Any) -> tuple[str, str]:
     """(outcome-class, label) from a tool result row's content.
 
@@ -4066,6 +4198,12 @@ def build_internal_fallback(
     # With a Plan, the Plan description replaces those raw early turns and
     # occupies one reserved slot; globally ranked units fill the rest.
     head_count = system_head if plan_active and not null_mode else raw_head_count
+    # t_e8767525: evict pre-existing nameless ``tool_call_id … — collapsed``
+    # fossils BEFORE any region slicing — they must not survive into the
+    # tail region, the head, or the summary corpus. Runs unconditionally on
+    # every fallback build; compress() purges at its own entry too (belt
+    # rewires roles persistently, so both layers must sweep).
+    messages, _fossils_purged = _purge_fossil_digests(messages)
     tail_start = _verbatim_tail_start(messages, head_count, protect_last_n)
     # Bounded tail tool-pair collapse (Evan-approved, 2026-11-10): within
     # the protected tail keep only the N most recent tool pairs verbatim

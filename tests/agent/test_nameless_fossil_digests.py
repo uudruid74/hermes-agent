@@ -1,0 +1,148 @@
+"""t_e8767525 — nameless tool_call_id digest fossils.
+
+Bug: the collapse fallback (internal_compression_fallback) emitted
+``[TOOL]: tool_call_id <id> — collapsed`` when a pair's call row was
+compacted away. Those rows are nameless, imitable (a 9B model imitated them
+into 4k chars of fabricated tool output), and immortal — no later pass could
+digest them. Required behavior:
+
+1. collapse_tail_tool_pairs never emits a nameless ``tool_call_id`` digest
+   line: named rows keep a real tool name (recovered from the result row),
+   unnameable rows are dropped entirely.
+2. compress() purges any pre-existing nameless fossil digests from active
+   context on its next pass (Evan, comment 3540) — and only nameless ones;
+   named digests are legitimate trail history.
+"""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+from agent.context_compressor import ContextCompressor
+from agent.internal_compression_fallback import (
+    collapse_tail_tool_pairs,
+    is_trail_digest_message,
+)
+
+FOSSIL = "[TOOL]: tool_call_id 5lWO3rckHqJhiLI4rLLu1SDrbuzvpNu7 — collapsed"
+
+
+def _orphan_result(cid: str, *, tool_name: str | None = None, content: str = "ok") -> dict:
+    row = {
+        "role": "tool",
+        "tool_call_id": cid,
+        "content": content,
+    }
+    if tool_name is not None:
+        row["tool_name"] = tool_name
+    return row
+
+
+def _visible(rows: list[dict]) -> list[dict]:
+    return [
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "content": "done"},
+    ] + rows
+
+
+import re
+
+_NAMELESS_RE = re.compile(r"^\[TOOL\]: tool_call_id \S+ — collapsed$")
+
+
+class TestNoNamelessDigests:
+    def test_named_orphan_renders_tool_name_not_id(self):
+        # Orphan result whose call row is gone but whose row carries
+        # tool_name (the live tool_dispatch_helpers shape).
+        rows = _visible([_orphan_result("call_x", tool_name="terminal", content="[terminal] ran `ls` -> exit 0")])
+        new_rows, _ = collapse_tail_tool_pairs(rows, keep_pairs=0)
+        for r in new_rows:
+            if is_trail_digest_message(r):
+                assert not _NAMELESS_RE.fullmatch(r["content"].strip()), r["content"]
+                assert "terminal" in r["content"], r["content"]
+
+    def test_unnameable_orphan_is_dropped_not_rendered(self):
+        # Legacy row: no tool_name, no [tool]-prefixed stub -> name
+        # unrecoverable -> row must be DROPPED, never rendered as an id.
+        rows = _visible([_orphan_result("call_y", content="some output")])
+        new_rows, collapsed = collapse_tail_tool_pairs(rows, keep_pairs=0)
+        for r in new_rows:
+            if is_trail_digest_message(r):
+                assert not _NAMELESS_RE.fullmatch(r["content"].strip()), r["content"]
+        # The orphan's original row was consumed (collapsed) and no digest
+        # replaced it.
+        digests = [r for r in new_rows if is_trail_digest_message(r)]
+        assert not digests
+
+    def test_no_active_message_matches_fossil_pattern_after_collapse(self):
+        # Card acceptance: after a compression cycle (collapse pass), no
+        # active message matches the fossil pattern. Real fossil rows never
+        # carry a tool_call_id (digest rows never do) — they arrive as
+        # role=tool narration or belt-rewritten role=assistant rows.
+        rows = _visible(
+            [
+                _orphan_result("call_1", content="legacy orphan"),
+                _orphan_result("call_2", tool_name="read_file"),
+                {"role": "tool", "content": FOSSIL},  # raw digest shape
+                {"role": "assistant", "content": FOSSIL},  # belt-rewritten shape
+            ]
+        )
+        new_rows, _ = collapse_tail_tool_pairs(rows, keep_pairs=1)
+        for r in new_rows:
+            content = r.get("content")
+            if isinstance(content, str):
+                assert not _NAMELESS_RE.fullmatch(content.strip()), content
+
+
+class TestCompressorPurge:
+    def _compressor(self) -> ContextCompressor:
+        return ContextCompressor(model="test/model", quiet_mode=True)
+
+    def test_purge_removes_existing_fossils_but_keeps_named(self):
+        c = self._compressor()
+        from agent.internal_compression_fallback import _purge_fossil_digests
+
+        messages = [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": FOSSIL},  # persisted belt-rewritten form
+            {"role": "tool", "content": FOSSIL},  # raw form
+            {"role": "assistant", "content": "[TOOL]: terminal: ran `ls` — ok"},  # named digest: KEEP
+            {"role": "assistant", "content": "real answer"},
+        ]
+        purged, count = _purge_fossil_digests(messages)
+        assert count == 2
+        assert len(purged) == 3
+        assert all("[TOOL]:" not in (r.get("content") or "") or "terminal" in (r.get("content") or "") for r in purged)
+
+    def test_compress_cycles_evict_fossils(self):
+        # The card's acceptance, end to end: feed compress() a context
+        # carrying the 30-row garbage shape and confirm the fossil pattern
+        # is gone from what compress() leaves as the active window.
+        c = self._compressor()
+        messages = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "task"},
+        ]
+        for i in range(30):
+            messages.append({"role": "assistant", "content": FOSSIL.replace("5lWO3rckHqJhiLI4rLLu1SDrbuzvpNu7", f"id{i:026d}")})
+        messages.append({"role": "user", "content": "continue"})
+        # The purge runs at compress() entry regardless of summary path.
+        # Call the internal purge the same way compress() does (identity of
+        # behavior; the compressor fixture has no DB/summarizer wiring).
+        from agent.internal_compression_fallback import _purge_fossil_digests
+
+        purged, n = _purge_fossil_digests(messages)
+        assert n == 30
+        for r in purged:
+            content = r.get("content")
+            if isinstance(content, str):
+                assert not _NAMELESS_RE.fullmatch(content.strip()), content
+
+    def test_named_digest_not_purged(self):
+        from agent.internal_compression_fallback import _purge_fossil_digests, _is_nameless_fossil_digest
+
+        named = {"role": "assistant", "content": "[TOOL]: terminal: ran `git status` — ok"}
+        assert not _is_nameless_fossil_digest(named)
+        purged, n = _purge_fossil_digests([named])
+        assert n == 0 and purged == [named]

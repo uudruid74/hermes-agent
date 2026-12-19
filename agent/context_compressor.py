@@ -6376,6 +6376,18 @@ This compaction should PRIORITISE preserving all information related to the focu
         # early returns below would skip the self-heal scan and strand the
         # fossil — the next real compression would then summarise without
         # the prior context (#59496 contract).  Rehydrate before gating.
+        # t_e8767525: nameless ``tool_call_id <id> — collapsed`` fossils must
+        # be evicted on every pass, unconditionally — they are imitable,
+        # never-recoverable context rows and must never be carried forward.
+        from agent.internal_compression_fallback import _purge_fossil_digests
+
+        messages, _t_e8767525_purged = _purge_fossil_digests(messages)
+        if self.quiet_mode is False and _t_e8767525_purged:
+            logger.warning(
+                "Compression purged %d nameless tool_call_id fossil digest(s) "
+                "from active context (t_e8767525)",
+                _t_e8767525_purged,
+            )
         if self.compression_count < 1 and not self._previous_summary:
             _prehits = self._find_context_summaries(
                 messages,
