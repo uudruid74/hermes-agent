@@ -7870,6 +7870,56 @@ def run_conversation(
                 
                 final_msg = agent._build_assistant_message(assistant_message, finish_reason)
 
+                # ── Digest-imitation guard (t_06627c37) ────────────────
+                # A small model that has seen trail-digest rows copies the
+                # shape and emits tool calls as plain text: assistant
+                # content made only of ``[TOOL]: / [RECAP]: `` digest
+                # lines, tool_calls empty, finish_reason=stop. Ornith
+                # delivered exactly that to the user as chat (21:14:21,
+                # "Why is it a user message instead of being executed?").
+                # This is a dropped tool call in DISGUISE — re-prompt with
+                # the same bounded recovery path, never deliver it.
+                try:
+                    from agent.internal_compression_fallback import (
+                        is_digest_imitation_turn,
+                    )
+
+                    if (
+                        finish_reason == "stop"
+                        and is_digest_imitation_turn(final_msg)
+                        and getattr(agent, "_dropped_toolcall_retries", 0) < 3
+                    ):
+                        agent._dropped_toolcall_retries = (
+                            getattr(agent, "_dropped_toolcall_retries", 0) + 1
+                        )
+                        logger.warning(
+                            "assistant turn is pure digest imitation (tool calls "
+                            "written as text) — re-prompting to emit real calls "
+                            "(retry %d/3, model=%s provider=%s)",
+                            agent._dropped_toolcall_retries, agent.model, agent.provider,
+                        )
+                        agent._emit_status(
+                            "↻ Model wrote tool calls as text — re-prompting "
+                            f"({agent._dropped_toolcall_retries}/3)"
+                        )
+                        final_msg["_dropped_toolcall_nudge"] = True
+                        messages.append(final_msg)
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "Your previous turn wrote tool calls as plain text "
+                                "instead of issuing them. Do not narrate or restate "
+                                "them — issue the actual tool calls now to continue "
+                                "the task."
+                            ),
+                            "_dropped_toolcall_nudge": True,
+                        })
+                        agent._session_messages = messages
+                        final_response = None
+                        continue
+                except Exception:
+                    logger.debug("digest-imitation guard failed", exc_info=True)
+
                 # ── Dropped tool-call recovery (copilot/Claude) ────────
                 # Some providers (observed: claude-opus-4.8 / claude-sonnet-4.5
                 # on GitHub Copilot, ~2026-07) return finish_reason="tool_calls"

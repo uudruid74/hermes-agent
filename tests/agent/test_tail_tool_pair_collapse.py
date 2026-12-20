@@ -105,7 +105,7 @@ class TestBoundedCollapse:
         for d in digests:
             assert d["role"] == "tool"
             assert not d.get("tool_call_id")
-            assert d["content"].startswith("[TOOL]: ")
+            assert d["content"].startswith("[RECAP]: ")
             assert "\n" not in d["content"]
 
         # The 8 newest pairs ride verbatim: their rows survive byte-identical.
@@ -167,7 +167,7 @@ class TestAlternationAndBelt:
         # The normalization is narrow: a bare stray tool row is still
         # dropped; a digest row survives as normalized assistant narration.
         stray = {"role": "tool", "tool_call_id": "call_gone", "content": "orphan"}
-        digest = {"role": "tool", "content": "[TOOL]: terminal run — ok"}
+        digest = {"role": "tool", "content": "[RECAP]: terminal run — ok"}
         msgs = [
             {"role": "user", "content": "hi"},
             stray,
@@ -317,9 +317,9 @@ class TestVerdictExcerptCarry:
         digests = [r["content"] for r in new_rows if is_trail_digest_message(r)]
         assert len(digests) == 4, "5 pairs, keep 1 → 4 collapsed"
         content = next(d for d in digests if "run step 0" in d)
-        # "[TOOL]: " prefix stays at position 0 (is_trail_digest_message
+        # "[RECAP]: " prefix stays at position 0 (is_trail_digest_message
         # semantics); the excerpt rides UNDER the trail line in the same unit.
-        assert content.startswith("[TOOL]: ")
+        assert content.startswith("[RECAP]: ")
         lines = content.split("\n")
         assert len(lines) >= 2, "excerpt must ride under the trail line"
         assert "error" in lines[1] or "Traceback" in lines[1]

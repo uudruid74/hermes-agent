@@ -680,12 +680,24 @@ def repair_message_sequence(agent, messages: List[Dict]) -> int:
     # repair_message_sequence_with_cursor and the no-inserted-rows
     # invariant. Lazy import: keep the belt's import surface at module
     # load unchanged (same pattern as hermes_state's restore repair).
-    from agent.internal_compression_fallback import is_trail_digest_message
+    from agent.internal_compression_fallback import (
+        is_trail_digest_message,
+        retag_legacy_digest_content,
+    )
 
     for msg in messages:
-        if isinstance(msg, dict) and is_trail_digest_message(msg):
+        if not isinstance(msg, dict):
+            continue
+        if is_trail_digest_message(msg):
             msg["role"] = "assistant"
             drop_stale_api_content(msg)
+            repairs += 1
+        elif retag_legacy_digest_content(msg):
+            # t_06627c37: persisted belt-rewritten narration rows
+            # (role=assistant, ``[TOOL]: `` digest content, no tool_calls)
+            # are the imitation template a small model copies into
+            # text-only "tool calls" — re-tag the prefix to the
+            # non-serialization recap shape on every request.
             repairs += 1
 
     # Pass 0: merge consecutive assistant messages. Runs BEFORE Pass 1 so

@@ -107,7 +107,7 @@ def test_middle_tool_rows_collapse_into_lexrank_with_provenance():
     # t_235275a0: no section headers — the tool line is a stream unit.
     assert not re.search(r"(?m)^#{1,6}\s", summary)
     # Ruling 3: [#xx] = the outcome row's id; the stamp is that row's own.
-    assert "[#4] [TOOL]: terminal: pytest tests/agent — exit 1 (00:01:41)" in summary
+    assert "[#4] [RECAP]: terminal: pytest tests/agent — exit 1 (00:01:41)" in summary
     assert summary.startswith(icf.INTERNAL_FALLBACK_PREFIX)
 
 
@@ -133,12 +133,12 @@ def test_pair_as_unit_error_then_fix_one_line():
     summary = fallback.summary
     assert (
         re.search(
-            r"\[TOOL\]: terminal: pytest tests/agent — exit 1→exit 0 \(\d{2}:\d{2}:\d{2}\)",
+            r"\[RECAP\]: terminal: pytest tests/agent — exit 1→exit 0 \(\d{2}:\d{2}:\d{2}\)",
             summary,
         )
         is not None
     )
-    assert summary.count("[TOOL]: terminal: pytest tests/agent") == 1
+    assert summary.count("[RECAP]: terminal: pytest tests/agent") == 1
 
 
 def test_tool_units_interleave_chronologically_with_prose():
@@ -155,7 +155,7 @@ def test_tool_units_interleave_chronologically_with_prose():
     summary = build_internal_fallback(
         messages, protect_head_count=2, protect_last_n=1, target_tokens=4_000
     ).summary
-    assert summary.index("alphaword") < summary.index("[TOOL]:") < summary.index("betaword")
+    assert summary.index("alphaword") < summary.index("[RECAP]:") < summary.index("betaword")
     # Prose units carry handles + stamps too (ruling 3: emitted units).
     assert "[#3] [USER]: alphaword" in summary
     assert "[#6] [USER]: betaword" in summary
@@ -164,7 +164,7 @@ def test_tool_units_interleave_chronologically_with_prose():
 def test_tool_boost_is_bounded():
     messages = [_system("sys"), _user("start", 1.0)]
     tool = _Unit(
-        text="[TOOL]: terminal: pytest tests/agent — exit 0",
+        text="[RECAP]: terminal: pytest tests/agent — exit 0",
         order=(0, 0),
         token_count=8,
         role="tool",
@@ -235,7 +235,7 @@ def test_rows_without_ids_render_without_handles():
         messages, protect_head_count=2, protect_last_n=1, target_tokens=4_000
     )
     summary = fallback.summary
-    assert "[TOOL]: terminal: make build — exit 0" in summary
+    assert "[RECAP]: terminal: make build — exit 0" in summary
     assert "[#" not in summary
 
 
@@ -323,7 +323,7 @@ def test_no_section_headers_anywhere():
         memory_context="[0.5] remember the frobnicator",
         previous_summary=(
             "[CONTEXT WINDOW COMPRESSED]\n\n"
-            "[#9] [TOOL]: terminal: make lint — ok (00:09:09)\n\n"
+            "[#9] [RECAP]: terminal: make lint — ok (00:09:09)\n\n"
             "[PRIOR CONTEXT SUMMARY]\nolder paragraph\n[END OF PRIOR CONTEXT SUMMARY]"
         ),
     ).summary
@@ -358,9 +358,9 @@ def test_empty_args_calls_recover_target_from_result_stub():
     summary = build_internal_fallback(
         messages, protect_head_count=2, protect_last_n=1, target_tokens=8_000
     ).summary
-    assert "[#4] [TOOL]: terminal: make build — exit 1 (00:01:41)" in summary
-    assert "[#6] [TOOL]: write_file: /tmp/trace_506k.py — ok (00:03:21)" in summary
-    assert "[#8] [TOOL]: patch: /tmp/trace_506k.py — ok (00:05:01)" in summary
+    assert "[#4] [RECAP]: terminal: make build — exit 1 (00:01:41)" in summary
+    assert "[#6] [RECAP]: write_file: /tmp/trace_506k.py — ok (00:03:21)" in summary
+    assert "[#8] [RECAP]: patch: /tmp/trace_506k.py — ok (00:05:01)" in summary
 
 
 def test_tell_renders_as_call_reference_not_body():
@@ -381,7 +381,7 @@ def test_tell_renders_as_call_reference_not_body():
     summary = build_internal_fallback(
         messages, protect_head_count=2, protect_last_n=1, target_tokens=4_000
     ).summary
-    assert "[#4] [TOOL]: tell → tool_call_id c1 — ok (00:01:41)" in summary
+    assert "[#4] [RECAP]: tell → tool_call_id c1 — ok (00:01:41)" in summary
     assert "Forensic read of /tmp/final.txt body" not in summary
 
 
@@ -431,13 +431,13 @@ def test_the_five_rulings_hold_in_one_emitted_block():
     assert "terminal: pytest tests/agent — exit 1→exit 0" in summary
     # 2) bounded tool boost (unit tests above pin the ceiling)
     # 3) [#xx] + role + timestamps
-    assert "[#5] [TOOL]:" in summary
+    assert "[#5] [RECAP]:" in summary
     assert "(00:01:41)" in summary
     # 4) chronological, NO section headers
     assert not re.search(r"(?m)^#{1,6}\s", summary)
     positions = [
         summary.find("[USER]: alphaword explains the widget migration"),
-        summary.find("[TOOL]: terminal: pytest tests/agent"),
+        summary.find("[RECAP]: terminal: pytest tests/agent"),
     ]
     assert -1 not in positions and positions[0] < positions[1]
     # 5) Protected/global area untouched — nothing boosted in this payload

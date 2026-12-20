@@ -4,7 +4,7 @@ Rows admit through `_tool_trail_scan` and collapse through `_tool_trail_lines`
 only when they are paired assistant tool_calls + tool results; verbatim-tail
 rows are gated (c) and never admitted.
 
-t_235275a0 emitted-block format: lines render as ``[TOOL]: <identity> —
+t_235275a0 emitted-block format: lines render as ``[RECAP]: <identity> —
 <outcome>`` units (the ``[#id]`` handle and the row's own stamp ride
 ``_render_unit``); targets are recovered from the result stub when the call
 arguments were dropped; message-send tools render as
@@ -178,7 +178,7 @@ def test_line_format_is_one_line_with_provenance():
     assert len(lines) == 1
     text = lines[0].text
     assert text.count("\n") == 0
-    assert text == "[TOOL]: read_file: /home/ekl/agent/x.py — exit 0"
+    assert text == "[RECAP]: read_file: /home/ekl/agent/x.py — exit 0"
     assert lines[0].stamp == 51.0
     assert icf._render_unit(lines[0]).endswith("(00:00:51)")
 
@@ -198,7 +198,7 @@ def test_pair_as_unit_error_then_fix_one_line():
     ]
     assert len(_tool_trail_scan(rows)) == 2
     line = _tool_trail_lines(_tool_trail_scan(rows))[0]
-    assert line.text == "[TOOL]: terminal: make build — exit 1→exit 0"
+    assert line.text == "[RECAP]: terminal: make build — exit 1→exit 0"
     assert line.key == "terminal: make build — exit 1→exit 0"
     assert line.text.count("\n") == 0
     assert line.stamp == 101.0
@@ -232,7 +232,7 @@ def test_two_runs_of_one_class_collapse_to_one_line():
     ]
     lines = _tool_trail_lines(_tool_trail_scan(rows))
     assert len(lines) == 1
-    assert lines[0].text == "[TOOL]: terminal: make build — exit 0"
+    assert lines[0].text == "[RECAP]: terminal: make build — exit 0"
 
 
 def test_empty_args_rows_still_admit_the_action():
@@ -278,8 +278,8 @@ def test_echo_marker_spine_never_reaches_the_ledger():
 
 def test_own_path_salience_orders_path_command_edit_exit():
     """Text-shape salience on the trail's own path (never llmslim_selector)."""
-    rich = _trail_salience("[TOOL]: patch: /home/ekl/agent/x.py — exit 1→exit 0")
-    poor = _trail_salience("[TOOL]: terminal: hello — ok")
+    rich = _trail_salience("[RECAP]: patch: /home/ekl/agent/x.py — exit 1→exit 0")
+    poor = _trail_salience("[RECAP]: terminal: hello — ok")
     assert rich >= 3 and poor == 0
     assert rich > poor
 
@@ -335,8 +335,8 @@ def test_collapsed_tool_units_carry_provenance():
     assert unit.role == "tool"
     assert unit.row_id == 7
     assert unit.stamp == 101.0
-    assert unit.text == "[TOOL]: terminal: make build — exit 0"
-    assert icf._render_unit(unit) == "[#7] [TOOL]: terminal: make build — exit 0 (00:01:41)"
+    assert unit.text == "[RECAP]: terminal: make build — exit 0"
+    assert icf._render_unit(unit) == "[#7] [RECAP]: terminal: make build — exit 0 (00:01:41)"
 
 
 # ------------------------------------------------- emission through the build

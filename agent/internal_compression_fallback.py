@@ -1240,6 +1240,41 @@ def _strip_tail_tool_rows(
 # rows — tool output was 78% of the protected tail and off-limits.
 
 _TRAIL_DIGEST_PREFIX = "[TOOL]: "
+# t_06627c37: the emission prefix is now prose-recap shaped. The old
+# ``[TOOL]: `` tag read as tool-call serialization, and a small model that
+# sees assistant-role rows starting with it imitates the "shape" — writing
+# tool calls as plain text with finish_reason=stop (ornith 377043/377069,
+# delivered to the user as chat). Detection still accepts BOTH shapes so
+# persisted legacy rows stay recognized; every renderer emits ``[RECAP]: ``.
+_TRAIL_DIGEST_EMIT_PREFIX = "[RECAP]: "
+_TRAIL_DIGEST_PREFIXES = (_TRAIL_DIGEST_PREFIX, _TRAIL_DIGEST_EMIT_PREFIX)
+
+
+def _starts_with_trail_digest_prefix(content: str) -> bool:
+    return any(content.startswith(p) for p in _TRAIL_DIGEST_PREFIXES)
+
+
+def retag_legacy_digest_content(message: dict[str, Any]) -> bool:
+    """Rewrite a persisted ``[TOOL]: `` digest row's prefix to ``[RECAP]: ``.
+
+    In-place, belt-time (t_06627c37): the belt-rewritten narration rows
+    (``role=assistant``, digest content, no ``tool_calls``) persisted by
+    older builds keep the tool-call-serialization shape alive in every
+    later request. Re-tagging the prefix scrubs the imitation template
+    while keeping the history readable. Returns True when rewritten.
+    """
+    content = message.get("content")
+    if not isinstance(content, str) or not content.startswith(_TRAIL_DIGEST_PREFIX):
+        return False
+    if message.get("tool_call_id") or message.get("tool_calls"):
+        return False
+    # Multi-line blobs (the persisted belt-merged narration, e.g. ornith
+    # 377043: eight fused digest lines) must be re-tagged PER LINE — a
+    # prefix-only rewrite would leave lines 2..N still bait-shaped.
+    message["content"] = content.replace(
+        _TRAIL_DIGEST_PREFIX, _TRAIL_DIGEST_EMIT_PREFIX
+    )
+    return True
 
 
 def is_trail_digest_message(message: dict[str, Any]) -> bool:
@@ -1258,7 +1293,46 @@ def is_trail_digest_message(message: dict[str, Any]) -> bool:
     if message.get("role") != "tool" or message.get("tool_call_id"):
         return False
     content = message.get("content")
-    return isinstance(content, str) and content.startswith(_TRAIL_DIGEST_PREFIX)
+    return isinstance(content, str) and _starts_with_trail_digest_prefix(content)
+
+
+def is_digest_imitation_turn(message: dict[str, Any]) -> bool:
+    """True when an assistant turn is made ONLY of digest-format lines.
+
+    t_06627c37: a small model that has seen trail-digest rows copies the
+    "shape" and emits tool calls as plain text — assistant content whose
+    every non-empty line starts with a trail-digest prefix, with no actual
+    ``tool_calls`` and nothing else said. Such a turn is not a message to
+    the user; it is a dropped tool call in disguise and must never be
+    delivered as chat. Single-line digest quotes (one line only) are left
+    alone — a genuine one-line answer could false-positive.
+    """
+    if message.get("role") != "assistant" or message.get("tool_calls"):
+        return False
+    content = message.get("content")
+    if not isinstance(content, str):
+        return False
+    entries = 0
+    in_digest = False
+    for raw_ln in content.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if _starts_with_trail_digest_prefix(ln):
+            entries += 1
+            in_digest = True
+        elif in_digest:
+            # Continuation of the current digest entry — heredoc bodies
+            # (``EOF``-terminated python) and multi-line commands span
+            # physical lines; ornith 377069's two digest entries spanned
+            # ten. Anything after a digest-prefix line belongs to it until
+            # the next prefix line.
+            continue
+        else:
+            # A foreign (prose) line BEFORE any digest entry — a real
+            # answer that merely cites a digest. Conservative: not flagged.
+            return False
+    return entries >= 2
 
 
 def _tool_call_rows_by_id(
@@ -1419,7 +1493,7 @@ def collapse_tail_tool_pairs(
         else:
             # Even with a name the renderer produced nothing; degrade to a
             # NAMED short line, never the nameless id form.
-            digest_for[cid] = f"{_TRAIL_DIGEST_PREFIX}{tool_name} — collapsed"
+            digest_for[cid] = f"{_TRAIL_DIGEST_EMIT_PREFIX}{tool_name} — collapsed"
 
     # Assemble: visible rows and kept units pass through byte-identical;
     # each collapsed pair's rows collapse to one digest at its first row.
@@ -1781,7 +1855,7 @@ def _terminal_marker_units(
         # Unit format (t_235275a0): role-tagged like every other emitted
         # unit; the ``=== label ===`` span survives byte-exact as a
         # substring (the marker is the evidence layer).
-        text = f"[TOOL]: {marker}\n{_render_exit_tombstone(command, exit_code)}"
+        text = f"{_TRAIL_DIGEST_EMIT_PREFIX}{marker}\n{_render_exit_tombstone(command, exit_code)}"
         units.append(
             _Unit(
                 text=text,
@@ -3667,7 +3741,7 @@ def _is_nameless_fossil_digest(message: dict[str, Any]) -> bool:
     content = message.get("content")
     if not isinstance(content, str):
         return False
-    if not content.startswith(_TRAIL_DIGEST_PREFIX):
+    if not _starts_with_trail_digest_prefix(content):
         return False
     name = _tool_name_of(message, digest=True)
     if name is not None:
@@ -3676,7 +3750,7 @@ def _is_nameless_fossil_digest(message: dict[str, Any]) -> bool:
 
 
 _NAMELESS_FOSSIL_RE = re.compile(
-    r"^\[TOOL\]: tool_call_id \S+ — collapsed$"
+    r"^\[(?:TOOL|RECAP)\]: tool_call_id \S+ — collapsed$"
 )
 
 # Inside a multi-line message blob: any digest-style line carrying the raw
@@ -3946,7 +4020,7 @@ def _tool_trail_lines(occurrences: list[_TrailOccurrence]) -> list[_TrailLine]:
             # ``_render_unit``; the fused span lives in the ``→``-joined
             # outcome labels (``exit 1→exit 0``), never a second clock.
             key = f"{_trail_identity(tool, display)} — {labels}"
-            text = f"[TOOL]: {key}"
+            text = f"{_TRAIL_DIGEST_EMIT_PREFIX}{key}"
             # t_a177c69e tweak 1b: the pair's result verdict excerpt rides
             # UNDER the trail line, inside the SAME unit (constraint a — the
             # pair is never separately ranked).  Dedup keys stay excerpt-free
@@ -4027,7 +4101,7 @@ def _collapsed_tool_units(
     """
     units: list[_Unit] = []
     for line in _tool_trail_lines(_tool_trail_scan(rows, start_index=start_index)):
-        text = f"[TOOL]: {line.key}"
+        text = f"{_TRAIL_DIGEST_EMIT_PREFIX}{line.key}"
         units.append(
             _Unit(
                 text=text,
