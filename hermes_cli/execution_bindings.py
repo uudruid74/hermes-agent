@@ -1525,6 +1525,55 @@ def _plan_dead_run_facts(
     }
 
 
+def _restamp_pending_review_binding(
+    conn: sqlite3.Connection,
+    plan_id: str,
+    key: ExecutionKey,
+    revision: int,
+) -> None:
+    """Re-stamp a pending review's binding payload after a re-bind.
+
+    t_d8e4bfa8: a ``plan continue`` re-claim (fresh gateway restart, dead
+    claim takeover) rewrites ``execution_bindings`` with a new revision
+    (and possibly a new session key), but the ``plan-step-review-pending``
+    event filed by the dead worker keeps the OLD payload.  ``advance``'s
+    pending fast-path deliberately mutates nothing (Evan 2026-09-29), so
+    the stale ``binding_revision`` never self-heals and ``review_plan_step``
+    fails with ``BindingRevisionConflict`` forever — the review could not
+    be resolved by any command (live deadlock: t_325c2300, expected 8,
+    found 10).  Same task, same step — nothing about the review changed;
+    only the binding identity under it moved.  Re-stamp the binding
+    fields (profile / root_session_id / binding_revision) inside this
+    same transaction so the reviewer's rebuild of the key resolves the
+    NEW binding row.  Step and summary are preserved verbatim.
+    """
+    row = conn.execute(
+        "SELECT id, payload FROM task_events WHERE task_id = ? "
+        "AND kind = 'plan-step-review-pending' ORDER BY id DESC LIMIT 1",
+        (plan_id,),
+    ).fetchone()
+    if row is None:
+        return
+    try:
+        payload = json.loads(row["payload"] or "{}")
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return
+    if not isinstance(payload, dict):
+        return
+    stamp = {
+        "profile": key.profile,
+        "root_session_id": key.root_session_id,
+        "binding_revision": revision,
+    }
+    if all(payload.get(k) == v for k, v in stamp.items()):
+        return
+    payload.update(stamp)
+    conn.execute(
+        "UPDATE task_events SET payload = ? WHERE id = ?",
+        (json.dumps(payload), row["id"]),
+    )
+
+
 def continue_plan(
     conn: sqlite3.Connection,
     key: ExecutionKey,
@@ -1658,6 +1707,7 @@ def continue_plan(
             "VALUES (?, ?, ?, ?, ?, ?)",
             (key.profile, key.root_session_id, plan_id, revision, now, now),
         )
+        _restamp_pending_review_binding(conn, plan_id, key, revision)
         changed = conn.execute(
             "UPDATE tasks SET assignee = ?, session_id = ?, status = 'manual' "
             "WHERE id = ? AND status IN ('manual', 'archived', 'blocked', 'attention')",
