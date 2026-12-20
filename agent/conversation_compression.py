@@ -3572,35 +3572,81 @@ def compress_context(
         ):
             from agent.internal_compression_fallback import shrink_tail_to_window
 
-            # Token target: window minus a system-prompt + schema margin so
-            # the assembled REQUEST fits, not just the message list. The
-            # target lives in CALIBRATED space (the verdict's space), so
-            # the rough-space shrinker gets it divided by the ratio.
-            _sys_overhead = max(0, _calibrated_est - _post_full_est)
+            # Token target (t_c2474c63 round 5, review fix): the message
+            # budget is the window minus the CALIBRATED system-floor — the
+            # zero-message request (system prompt + tool schemas) scaled
+            # by the same ratio — minus a safety margin. Previously the
+            # quantity subtracted was the whole-request calibration
+            # inflation, which over-shrank the tail. The result lives in
+            # calibrated space; the rough-space shrinker gets it divided
+            # by the ratio.
+            _sys_floor_rough = estimate_request_tokens_rough(
+                [],
+                system_prompt=new_system_prompt or "",
+                tools=getattr(agent, "tools", None) or None,
+            )
+            _sys_floor_cal = int(_sys_floor_rough * _cal_ratio) if _cal_ratio > 1.0 else _sys_floor_rough
             _tail_target = max(
                 1000,
-                int((_shrink_window - _sys_overhead - 2000) / max(_cal_ratio, 1.0)),
+                int((_shrink_window - _sys_floor_cal - 2000) / max(_cal_ratio, 1.0)),
             )
 
             def _msg_est(m: dict) -> int:
                 return max(1, len(str(m.get("content", ""))) // 4)
 
-            _shrunk = shrink_tail_to_window(
-                compressed,
-                keep_last_n=max(4, getattr(agent.context_compressor, "protect_last_n", 8) or 8),
-                token_target=_tail_target,
-                estimate_tokens=_msg_est,
-            )
-            if _shrunk is not compressed and len(_shrunk) != len(compressed):
-                logger.warning(
-                    "Tail shrink engaged (session=%s): calibrated estimate ~%s >= "
-                    "window %s with no evictable middle — shrunk %d -> %d rows "
-                    "(t_c2474c63 round 4).",
-                    agent.session_id or "none",
-                    f"{_calibrated_est:,}", f"{_shrink_window:,}",
-                    len(compressed), len(_shrunk),
+            # Convergence loop (t_c2474c63 round 5): the content-space
+            # token estimate the shrinker optimizes does not include the
+            # per-row request overhead (ids, roles, tool_call scaffolding)
+            # that estimate_request_tokens_rough counts, so a single pass
+            # can reach its content target with the FULL estimate still
+            # over the window. Re-measure with the full estimator after
+            # each pass and shrink again until the calibrated full
+            # estimate fits, the shrink stops making progress, or the
+            # iteration cap trips.
+            for _shrink_pass in range(3):
+                _shrunk_full_est = estimate_request_tokens_rough(
+                    compressed,
+                    system_prompt=new_system_prompt or "",
+                    tools=getattr(agent, "tools", None) or None,
                 )
-                compressed = _shrunk
+                _shrunk_full_cal = (
+                    int(_shrunk_full_est * _cal_ratio)
+                    if _cal_ratio > 1.0
+                    else _shrunk_full_est
+                )
+                if _shrunk_full_cal < _shrink_window:
+                    break
+
+                def _shrunk_est(ms) -> int:
+                    return sum(_msg_est(m) for m in ms)
+
+                _pre_shrink_est = _shrunk_est(compressed)
+                _shrunk = shrink_tail_to_window(
+                    compressed,
+                    keep_last_n=max(4, getattr(agent.context_compressor, "protect_last_n", 8) or 8),
+                    token_target=_tail_target - _shrink_pass * max(1000, _tail_target // 5),
+                    estimate_tokens=_msg_est,
+                )
+                # Adopt on EITHER signal: fewer rows (drop/collapse passes)
+                # OR materially lower rough estimate (pass-1/2 shrink tool
+                # bodies in place — same row count, smaller payload).
+                if (
+                    _shrunk is not compressed
+                    and (_shrunk_est(_shrunk) < _pre_shrink_est or len(_shrunk) != len(compressed))
+                ):
+                    logger.warning(
+                        "Tail shrink engaged (session=%s): calibrated estimate ~%s >= "
+                        "window %s with no evictable middle — pass %d: shrunk "
+                        "%d -> %d rows, rough ~%s -> ~%s (t_c2474c63 round 5).",
+                        agent.session_id or "none",
+                        f"{_shrunk_full_cal:,}", f"{_shrink_window:,}",
+                        _shrink_pass + 1,
+                        len(compressed), len(_shrunk),
+                        f"{_pre_shrink_est:,}", f"{_shrunk_est(_shrunk):,}",
+                    )
+                    compressed = _shrunk
+                else:
+                    break  # no further progress possible
 
         _session_commit_succeeded = False
         split_status = "not_applicable"
@@ -3949,13 +3995,16 @@ def compress_context(
             and not isinstance(_ctx_len_commit, bool)
             and _ctx_len_commit > 0
         )
-        # t_c2474c63 round 4: the provider-authority max() compares the
-        # POST-pass estimate against the PRE-pass measurement — it cannot
-        # see an undercounted post-pass payload. The calibration ratio
-        # (measured / rough, tracked per session) scales the rough
-        # estimate into provider-proportional space; the verdict uses the
-        # calibrated number so a JSON-heavy session can never log
-        # "committed" while the provider would reject the request.
+        # t_c2474c63 round 5: the verdict is the CALIBRATED post-pass
+        # estimate alone. The provider's measurement is the PRE-pass
+        # request size — using max(estimate, provider) let a stale
+        # pre-pass number veto an honestly-shrunk post-pass payload
+        # (round-5 E2E: tail shrunk 60k->48k rows-content, calibrated
+        # ~55k < window, yet "over-window" because provider 66,742 was
+        # max()-ed in). Calibration already carries the provider's
+        # information into the estimate via the ratio; the raw measurement
+        # feeds the ratio (above) and the retry logic in
+        # overflow_retry_decides, not this verdict.
         _cal_ratio_commit = (
             getattr(agent.context_compressor, "_provider_est_ratio", 0.0) or 0.0
         )
@@ -3964,10 +4013,7 @@ def compress_context(
             if _cal_ratio_commit > 1.0
             else _compressed_est
         )
-        _fit_reference_tokens = max(
-            _calibrated_est_commit,
-            provider_request_tokens or 0,
-        ) if _provider_authority else _calibrated_est_commit
+        _fit_reference_tokens = _calibrated_est_commit
         _request_over_window = (
             isinstance(_ctx_len_commit, int)
             and not isinstance(_ctx_len_commit, bool)

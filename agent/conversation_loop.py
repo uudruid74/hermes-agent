@@ -5667,6 +5667,19 @@ def run_conversation(
 
                     original_len = len(messages)
                     original_tokens = estimate_messages_tokens_rough(messages)
+                    # t_c2474c63 round 5: the provider JUST measured this
+                    # request over the window (error_msg). Parse the count
+                    # BEFORE compressing and hand it to the pass — the
+                    # calibrated fit verdict and the in-tail shrink rung
+                    # inside compress_context are dead code without it
+                    # (round-4 review defect: no production caller passed
+                    # provider_request_tokens, so _provider_est_ratio
+                    # stayed 0.0 and ornith kept 400-ing on "fits").
+                    from agent.turn_context import parse_provider_request_tokens
+
+                    _measured_overage_tokens = parse_provider_request_tokens(
+                        error_msg
+                    )
                     _overflow_input = messages
                     # Option A (LCM issue 441): pass the OVERHEAD-AWARE request size (msgs + tool
                     # schemas + system), not the tool-blind message count, so LCM forced-overflow
@@ -5676,6 +5689,7 @@ def run_conversation(
                         messages, system_message,
                         approx_tokens=estimate_request_tokens_rough(api_messages, tools=agent.tools or None),
                         task_id=effective_task_id,
+                        provider_request_tokens=_measured_overage_tokens or None,
                     )
                     if messages is _overflow_input and compression_skipped_due_to_lock(agent):
                         # #69870 lock-skip: the provider proved the request
