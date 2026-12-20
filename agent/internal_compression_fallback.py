@@ -4210,6 +4210,132 @@ def _omission_marker_summary(dropped: int) -> str:
     )
 
 
+def shrink_tail_to_window(
+    messages: list[dict[str, Any]],
+    *,
+    keep_last_n: int = 8,
+    token_target: int,
+    estimate_tokens=None,
+) -> list[dict[str, Any]]:
+    """t_c2474c63 round 4: deterministic in-tail shrink for convergence.
+
+    When system prompt + protected tail ALONE sit at/over the window the
+    summary loop cannot converge: the middle is empty, every pass returns
+    the same tail, and the request 400s forever. This rung shrinks the
+    tail itself, newest-first preservation:
+
+    1. Shrink oversized tool RESULT bodies (chronologically oldest first)
+       to head+tail around an omission marker.
+    2. Shrink oversized historical tool-call ARGUMENTS the same way.
+    3. Still over? Digest the oldest NON-protected tool pairs to one-line
+       trail digests (the Phase-4 rung).
+    4. Still over? Drop the oldest rows entirely (keep the newest
+       ``keep_last_n`` rows and any summary header verbatim, leaving an
+       omission marker in place of the first dropped run).
+
+    Never raises on content; only touches rows OLDER than the newest
+    ``keep_last_n``. Returns a new list when anything changed, else the
+    input list unchanged (identity preserved so callers can detect no-op).
+    """
+    if estimate_tokens is None:
+        def estimate_tokens(msg: dict[str, Any]) -> int:
+            return max(1, len(str(msg.get("content", ""))) // 4)
+
+    if len(messages) <= keep_last_n:
+        return messages
+    boundary = len(messages) - keep_last_n
+    out: list[Any] = [dict(m) if isinstance(m, dict) else m for m in messages]
+    changed = False
+
+    def _shrink_result_body(text: str, over: int) -> str | None:
+        if not isinstance(text, str) or len(text) < 800:
+            return None
+        head = max(400, len(text) - over * 4)
+        tail = 200
+        if head + tail >= len(text):
+            head = len(text) // 3
+        return (
+            text[:head]
+            + f"\n[... {len(text) - head - tail} chars omitted for length (t_c2474c63 tail shrink) ...]\n"
+            + (text[-tail:] if tail else "")
+        )
+
+    # Pass 1+2: shrink tool result bodies and long arguments, oldest first.
+    for idx in range(boundary):
+        msg = out[idx]
+        if not isinstance(msg, dict):
+            continue
+        # assistant tool_calls arguments
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            new_tcs = []
+            modified = False
+            for tc in msg["tool_calls"]:
+                if isinstance(tc, dict) and isinstance(tc.get("function"), dict):
+                    args = tc["function"].get("arguments", "")
+                    if isinstance(args, str) and len(args) > 500:
+                        new_args = _shrink_result_body(args, 0)
+                        if new_args:
+                            tc = {**tc, "function": {**tc["function"], "arguments": new_args}}
+                            modified = True
+                new_tcs.append(tc)
+            if modified:
+                out[idx] = {**msg, "tool_calls": new_tcs}
+                changed = True
+        # tool result body
+        over = estimate_tokens(msg) - 300
+        if over > 0 and msg.get("role") == "tool":
+            new_body = _shrink_result_body(str(msg.get("content", "")), over)
+            if new_body and len(new_body) < len(str(msg.get("content", ""))):
+                out[idx] = {**msg, "content": new_body}
+                changed = True
+        if changed and token_target and sum(estimate_tokens(m) for m in out if isinstance(m, dict)) <= token_target:
+            return out
+
+    # Pass 3: digest oldest tool pairs to trail lines.
+    from agent.internal_compression_fallback import collapse_tail_tool_pairs  # noqa: PLC0415
+
+    head_part = out[:boundary]
+    tail_part = out[boundary:]
+    collapsed, n_pairs = collapse_tail_tool_pairs(head_part, 0)
+    if n_pairs:
+        out = collapsed + tail_part
+        changed = True
+        boundary = len(out) - keep_last_n
+        if token_target and sum(estimate_tokens(m) for m in out if isinstance(m, dict)) <= token_target:
+            return out
+
+    # Pass 4: drop oldest rows wholesale (preserve a leading synthetic
+    # summary header if present), leave one omission marker.
+    FRONT_KEEP = 2  # [CONTEXT WINDOW COMPRESSED] summary + its ack, if any
+    droppable = max(0, boundary - FRONT_KEEP)
+    if droppable <= 0:
+        return out if changed else messages
+    _DROP = object()
+    dropped = 0
+    for idx in range(FRONT_KEEP, boundary):
+        if sum(estimate_tokens(m) for m in out if isinstance(m, dict)) <= token_target:
+            break
+        out[idx] = _DROP
+        dropped += 1
+    if not dropped:
+        return out if changed else messages
+    marker = {
+        "role": "user",
+        "content": _omission_marker_summary(dropped),
+        "_tail_shrink_omission": True,
+    }
+    final: list[dict[str, Any]] = []
+    marker_placed = False
+    for m in out:
+        if m is _DROP:
+            if not marker_placed:
+                final.append(marker)
+                marker_placed = True
+            continue
+        final.append(m)
+    return final
+
+
 def build_internal_fallback(
     messages: list[dict[str, Any]],
     *,

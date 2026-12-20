@@ -3519,6 +3519,89 @@ def compress_context(
             new_system_prompt = agent._build_system_prompt(system_message)
             agent._cached_system_prompt = new_system_prompt
 
+        # ── Calibrated fit + tail shrink (t_c2474c63 round 4) ────────────────
+        # The chars/4 rough estimator undercounts JSON-heavy payloads by
+        # ~33% (ornith: estimate 40.9-47.8k vs provider 64.6-75.7k), so a
+        # post-pass "fits" verdict built on it lies and the loop
+        # pinballs: evict → "fits" → 400 → evict. Two rungs:
+        # (1) CALIBRATION — once the provider has measured a real request
+        #     for this session, keep the max observed ratio of measured /
+        #     rough and scale every post-pass estimate by it. A
+        #     calibrated estimate ≥ window is over-window, full stop.
+        # (2) TAIL SHRINK — when system prompt + protected tail alone sit
+        #     at/over the window there is NO evictable middle and the
+        #     summary loop cannot converge. Shrink inside the tail
+        #     (biggest historical tool results → head+tail omission
+        #     marker, then oldest rows dropped newest-preserving) until
+        #     the calibrated estimate fits, before the commit writes.
+        if (
+            isinstance(provider_request_tokens, int)
+            and not isinstance(provider_request_tokens, bool)
+            and provider_request_tokens > 0
+            and messages_before_compression
+        ):
+            try:
+                _pre_full_est = estimate_request_tokens_rough(
+                    messages_before_compression,
+                    system_prompt=cached_system_prompt or "",
+                    tools=getattr(agent, "tools", None) or None,
+                )
+                if _pre_full_est > 0:
+                    _ratio = provider_request_tokens / _pre_full_est
+                    _cc_cal = agent.context_compressor
+                    _prev_ratio = getattr(_cc_cal, "_provider_est_ratio", 0.0) or 0.0
+                    # Grounded max: a session only ever gets heavier per
+                    # rough token, never lighter; keep the worst observed.
+                    _cc_cal._provider_est_ratio = max(_prev_ratio, min(_ratio, 4.0))
+            except Exception:
+                logger.debug("estimator calibration failed", exc_info=True)
+
+        _cal_ratio = getattr(agent.context_compressor, "_provider_est_ratio", 0.0) or 0.0
+        _post_full_est = estimate_request_tokens_rough(
+            compressed,
+            system_prompt=new_system_prompt or "",
+            tools=getattr(agent, "tools", None) or None,
+        )
+        _calibrated_est = int(_post_full_est * _cal_ratio) if _cal_ratio > 1.0 else _post_full_est
+        _shrink_window = getattr(agent.context_compressor, "context_length", None)
+        if (
+            isinstance(_shrink_window, int)
+            and not isinstance(_shrink_window, bool)
+            and _shrink_window > 0
+            and _calibrated_est >= _shrink_window
+        ):
+            from agent.internal_compression_fallback import shrink_tail_to_window
+
+            # Token target: window minus a system-prompt + schema margin so
+            # the assembled REQUEST fits, not just the message list. The
+            # target lives in CALIBRATED space (the verdict's space), so
+            # the rough-space shrinker gets it divided by the ratio.
+            _sys_overhead = max(0, _calibrated_est - _post_full_est)
+            _tail_target = max(
+                1000,
+                int((_shrink_window - _sys_overhead - 2000) / max(_cal_ratio, 1.0)),
+            )
+
+            def _msg_est(m: dict) -> int:
+                return max(1, len(str(m.get("content", ""))) // 4)
+
+            _shrunk = shrink_tail_to_window(
+                compressed,
+                keep_last_n=max(4, getattr(agent.context_compressor, "protect_last_n", 8) or 8),
+                token_target=_tail_target,
+                estimate_tokens=_msg_est,
+            )
+            if _shrunk is not compressed and len(_shrunk) != len(compressed):
+                logger.warning(
+                    "Tail shrink engaged (session=%s): calibrated estimate ~%s >= "
+                    "window %s with no evictable middle — shrunk %d -> %d rows "
+                    "(t_c2474c63 round 4).",
+                    agent.session_id or "none",
+                    f"{_calibrated_est:,}", f"{_shrink_window:,}",
+                    len(compressed), len(_shrunk),
+                )
+                compressed = _shrunk
+
         _session_commit_succeeded = False
         split_status = "not_applicable"
         if agent._session_db:
@@ -3866,10 +3949,25 @@ def compress_context(
             and not isinstance(_ctx_len_commit, bool)
             and _ctx_len_commit > 0
         )
+        # t_c2474c63 round 4: the provider-authority max() compares the
+        # POST-pass estimate against the PRE-pass measurement — it cannot
+        # see an undercounted post-pass payload. The calibration ratio
+        # (measured / rough, tracked per session) scales the rough
+        # estimate into provider-proportional space; the verdict uses the
+        # calibrated number so a JSON-heavy session can never log
+        # "committed" while the provider would reject the request.
+        _cal_ratio_commit = (
+            getattr(agent.context_compressor, "_provider_est_ratio", 0.0) or 0.0
+        )
+        _calibrated_est_commit = (
+            int(_compressed_est * _cal_ratio_commit)
+            if _cal_ratio_commit > 1.0
+            else _compressed_est
+        )
         _fit_reference_tokens = max(
-            _compressed_est,
+            _calibrated_est_commit,
             provider_request_tokens or 0,
-        ) if _provider_authority else _compressed_est
+        ) if _provider_authority else _calibrated_est_commit
         _request_over_window = (
             isinstance(_ctx_len_commit, int)
             and not isinstance(_ctx_len_commit, bool)
@@ -3879,7 +3977,8 @@ def compress_context(
         if _request_over_window:
             logger.error(
                 "Compression ran but the assembled request still exceeds the "
-                "window (session=%s): ~%s%s vs %s. Not reporting success.",
+                "window (session=%s): ~%s%s (calibrated ~%s) vs %s. Not "
+                "reporting success.",
                 agent.session_id or "none",
                 f"{_compressed_est:,}",
                 (
@@ -3887,6 +3986,7 @@ def compress_context(
                     if _provider_authority
                     else ""
                 ),
+                f"{_calibrated_est_commit:,}",
                 f"{agent.context_compressor.context_length:,}",
             )
         agent.context_compressor.last_prompt_tokens = -1
