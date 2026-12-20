@@ -7882,11 +7882,15 @@ def run_conversation(
                 try:
                     from agent.internal_compression_fallback import (
                         is_digest_imitation_turn,
+                        is_protocol_echo_turn,
                     )
 
                     if (
                         finish_reason == "stop"
-                        and is_digest_imitation_turn(final_msg)
+                        and (
+                            is_digest_imitation_turn(final_msg)
+                            or is_protocol_echo_turn(final_msg)
+                        )
                         and getattr(agent, "_dropped_toolcall_retries", 0) < 3
                     ):
                         agent._dropped_toolcall_retries = (

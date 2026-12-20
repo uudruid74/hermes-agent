@@ -1254,6 +1254,54 @@ def _starts_with_trail_digest_prefix(content: str) -> bool:
     return any(content.startswith(p) for p in _TRAIL_DIGEST_PREFIXES)
 
 
+_OOB_MARKER_OPEN = "[OUT-OF-BAND USER MESSAGE"
+_OOB_MARKER_CLOSE = "[/OUT-OF-BAND USER MESSAGE]"
+_TELL_ENVELOPE_TAIL = "If a reply is required, use 'tell'"
+_TELL_ENVELOPE_OPEN_RE = re.compile(
+    r"^\[[^\]]+\]\s*Incoming message from [\w\-]+ follows:"
+)
+
+
+def is_protocol_echo_turn(message: dict[str, Any]) -> bool:
+    """True when an assistant turn merely recites a protocol envelope.
+
+    t_463241b4: given a tell-envelope user message ("Incoming message
+    from X follows: --- … --- If a reply is required, use 'tell'…"), a
+    small model copies the message it just read back as its final answer
+    — re-wrapped in the OOB-steer marker it samples from the system
+    prompt (ornith 377080), or as the bare envelope (377075 echo class;
+    earlier 368782 shows the same mirror reflex). Such a recitation is
+    not a reply to the user and must never be delivered as chat.
+
+    Deliberately conservative: a genuine reply that OPENS with real
+    prose and merely QUOTES the marker mid-body is untouched (live
+    368782 shape: marker block followed by the agent's actual report —
+    that one delivered useful content and must keep flowing). Flagged
+    shapes all BEGIN with protocol furniture and carry no prose of the
+    model's own outside the recited envelope.
+    """
+    if message.get("role") != "assistant" or message.get("tool_calls"):
+        return False
+    content = message.get("content")
+    if not isinstance(content, str) or not content.strip():
+        return False
+    stripped = content.lstrip()
+
+    if stripped.startswith(_OOB_MARKER_OPEN):
+        # Marker-first turn. Only an echo when it recites the inbound
+        # envelope inside (tell-tail present) — a bare marker + short
+        # directive summary is the legitimate quoting shape.
+        return _TELL_ENVELOPE_TAIL in content
+
+    # Bare tell-envelope regurgitation: starts "…Incoming message from
+    # X follows:" and ends with the envelope tail — the model reading
+    # its wake note back instead of acting.
+    if _TELL_ENVELOPE_OPEN_RE.match(stripped):
+        return _TELL_ENVELOPE_TAIL in content
+
+    return False
+
+
 def retag_legacy_digest_content(message: dict[str, Any]) -> bool:
     """Rewrite a persisted ``[TOOL]: `` digest row's prefix to ``[RECAP]: ``.
 
