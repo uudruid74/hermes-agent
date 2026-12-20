@@ -33,13 +33,23 @@ class _FakeConn:
 
 
 def _install(monkeypatch, dispatcher, wake_log):
-    monkeypatch.setitem(sys.modules, "hermes_cli.kanban_db", types.SimpleNamespace(
+    import hermes_cli
+
+    fake_kb = types.SimpleNamespace(
         connect=lambda: _FakeConn(),
         sticky_dispatcher_for_task=lambda conn, task_id: dispatcher,
-    ))
+    )
+    # Both injection surfaces: sys.modules (enough when hermes_cli was never
+    # imported) AND the package attribute — `from hermes_cli import
+    # kanban_db` prefers getattr on the package, so a batch that imported
+    # the real module first (test_plan_wake_delivery etc.) otherwise binds
+    # the real DB and the dispatcher resolves to None (the 4-test batch
+    # pollution). Package-attribute patch is the durable fix.
+    monkeypatch.setitem(sys.modules, "hermes_cli.kanban_db", fake_kb)
+    monkeypatch.setattr(hermes_cli, "kanban_db", fake_kb, raising=False)
     monkeypatch.setitem(sys.modules, "cron.scheduler", types.SimpleNamespace(
-        _bridge_cli_wake=lambda target, message: (
-            wake_log.append((target, message)) or True
+        _bridge_cli_wake=lambda target, message, env=None: (
+            wake_log.append((target, message, env)) or True
         )))
     fake_logger = mock.Mock()
     monkeypatch.setattr("agent.conversation_loop.logger", fake_logger)
@@ -64,7 +74,7 @@ def test_truncation_error_wakes_reviewer_with_full_brief(monkeypatch):
 
     assert routed is True
     assert len(wakes) == 1
-    target, message = wakes[0]
+    target, message, _env = wakes[0]
     assert target == "zephyr"
     assert "ornith" in message
     assert "t_8ec07b41" in message
@@ -126,7 +136,7 @@ def test_env_task_worker_routes_even_without_plan_binding(monkeypatch):
     )
 
     assert routed is True
-    target, message = wakes[0]
+    target, message, _env = wakes[0]
     assert target == "wintermute"
     assert "gopher" in message
     assert "t_envworker" in message
@@ -136,11 +146,15 @@ def test_wake_failure_returns_true_but_does_not_raise(monkeypatch):
     """Unconfirmed wake: worker-side failure must never crash the gateway
     exit path; the reviewer didn't get it so the user fallback still
     applies (logged loudly)."""
-    def _wake_boom(target, message):
+    def _wake_boom(target, message, env=None):
         return False
-    monkeypatch.setitem(sys.modules, "hermes_cli.kanban_db", types.SimpleNamespace(
+    import hermes_cli
+
+    fake_kb = types.SimpleNamespace(
         connect=lambda: _FakeConn(),
-        sticky_dispatcher_for_task=lambda conn, task_id: "zephyr"))
+        sticky_dispatcher_for_task=lambda conn, task_id: "zephyr")
+    monkeypatch.setitem(sys.modules, "hermes_cli.kanban_db", fake_kb)
+    monkeypatch.setattr(hermes_cli, "kanban_db", fake_kb, raising=False)
     monkeypatch.setitem(sys.modules, "cron.scheduler", types.SimpleNamespace(
         _bridge_cli_wake=_wake_boom))
     fake_logger = mock.Mock()
@@ -189,7 +203,48 @@ def test_stop_guard_notice_still_works_after_refactor(monkeypatch):
     )
 
     assert len(wakes) == 1
-    target, message = wakes[0]
+    target, message, _env = wakes[0]
     assert target == "zephyr"
     assert "plan review t_8ec07b41" in message
     assert "plan advance/fail/block" in message
+
+
+def test_worker_error_wake_suppresses_visible_copy(monkeypatch):
+    """t_bbee3124 (Evan 2026-12-20: "errors go to the agent, not me"):
+    the dispatcher wake carries HERMES_SEND_SKIP_COPY=1 so the mandatory
+    -u visible copy never posts to the reviewer profile's home channel —
+    which in the shared-group topology is the HUMAN's chat. The wake turn
+    itself still lands in the dispatcher's session."""
+    wakes = []
+    _install(monkeypatch, "gopher", wakes)
+    agent = types.SimpleNamespace(agent_name="ornith", session_id="s1")
+
+    routed = notify_worker_error_dispatcher(
+        agent,
+        error_text="HTTP 503: beans: not enough VRAM",
+        plan_task_id="t_325c2300",
+        env_task="",
+        bound=True,
+    )
+
+    assert routed is True
+    assert len(wakes) == 1
+    _target, _message, env = wakes[0]
+    assert env is not None
+    assert env.get("HERMES_SEND_SKIP_COPY") == "1"
+
+
+def test_stall_notice_wake_suppresses_visible_copy(monkeypatch):
+    """Same t_bbee3124 rule for the stop-guard stall notice."""
+    wakes = []
+    _install(monkeypatch, "gopher", wakes)
+    agent = types.SimpleNamespace(agent_name="ornith", session_id="s1")
+
+    _notify_stall_dispatcher(
+        agent, plan_task_id="t_8ec07b41", env_task="", bound=True,
+    )
+
+    assert len(wakes) == 1
+    _target, _message, env = wakes[0]
+    assert env is not None
+    assert env.get("HERMES_SEND_SKIP_COPY") == "1"

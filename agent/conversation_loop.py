@@ -1355,11 +1355,28 @@ def _resolve_task_dispatcher(task_id: str) -> Optional[str]:
         return None
 
 
-def _wake_task_dispatcher(dispatcher: str, message: str) -> bool:
-    """VERIFIED wake to the dispatcher (best-effort; never raises)."""
+def _wake_task_dispatcher(
+    dispatcher: str,
+    message: str,
+    *,
+    agent_internal: bool = False,
+) -> bool:
+    """VERIFIED wake to the dispatcher (best-effort; never raises).
+
+    ``agent_internal`` (t_bbee3124, Evan 2026-12-20: "errors go to the
+    agent, not me") suppresses the mandatory ``-u`` visible copy that
+    ``hermes send -t`` otherwise posts to the target profile's home
+    channel — which for task reviewers in the shared group topic is the
+    HUMAN's chat. The dispatcher still receives the wake turn in its own
+    session; the human is not pinged by agent-to-agent error traffic.
+    """
     try:
         from cron.scheduler import _bridge_cli_wake
 
+        if agent_internal:
+            env = dict(os.environ)
+            env["HERMES_SEND_SKIP_COPY"] = "1"
+            return bool(_bridge_cli_wake(dispatcher, message, env=env))
         return bool(_bridge_cli_wake(dispatcher, message))
     except Exception:
         logger.debug(
@@ -1413,7 +1430,9 @@ def _notify_stall_dispatcher(
         f"The step/task is still open. Review with: plan review {task_id} "
         f"approved|denied — or nudge the worker forward yourself."
     )
-    delivered = _wake_task_dispatcher(dispatcher, message)
+    delivered = _wake_task_dispatcher(
+        dispatcher, message, agent_internal=True
+    )
     if delivered:
         logger.info(
             "stop-guard stall notice delivered to dispatcher=%s task=%s",
@@ -1479,7 +1498,9 @@ def notify_worker_error_dispatcher(
         f"and to resume {task_id} (plan continue / a direct nudge — as "
         f"appropriate). Do NOT assume the step/task completed."
     )
-    delivered = _wake_task_dispatcher(dispatcher, message)
+    delivered = _wake_task_dispatcher(
+        dispatcher, message, agent_internal=True
+    )
     if delivered:
         logger.info(
             "worker-error notice delivered to dispatcher=%s task=%s",

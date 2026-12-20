@@ -1840,8 +1840,15 @@ def _emit_plan_stop_nudge(
     from cron.scheduler import _bridge_cli_wake
 
     target = wake_target_for(conn, task_id, profile)
+    # t_bbee3124: internal agent work wakes (nudges) carry no visible copy —
+    # the copy would post to the target profile's home channel, which in the
+    # shared-group topology is the human's chat.
+    import os as _os
+
+    env = dict(_os.environ)
+    env["HERMES_SEND_SKIP_COPY"] = "1"
     try:
-        return bool(_bridge_cli_wake(target, text))
+        return bool(_bridge_cli_wake(target, text, env=env))
     except (OSError, ValueError):  # pragma: no cover - defensive only
         return False
 

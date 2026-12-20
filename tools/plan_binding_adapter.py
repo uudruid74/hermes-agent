@@ -1099,7 +1099,15 @@ def _send_user(
         target = kb.wake_target_for(conn, task_id, profile)
     from cron.scheduler import _bridge_cli_wake
 
-    if _bridge_cli_wake(target, message):
+    # t_bbee3124 (Evan 2026-12-20: "errors go to the agent, not me"):
+    # protocol asks to an agent reviewer (review request, park, tool-limit)
+    # are agent-to-agent traffic — the dispatcher gets the wake turn in its
+    # own session; the mandatory -u visible copy would otherwise post to
+    # the reviewer profile's home channel, which in the shared-group
+    # topology is the HUMAN's chat. Skip it for this route.
+    env = dict(os.environ)
+    env["HERMES_SEND_SKIP_COPY"] = "1"
+    if _bridge_cli_wake(target, message, env=env):
         return None
     return f"'hermes send -t {target}' did not confirm delivery"
 

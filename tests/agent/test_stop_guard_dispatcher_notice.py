@@ -24,20 +24,33 @@ class _FakeConn:
         pass
 
 
+def _fake_kb_module(monkeypatch, **kw):
+    """Install the kb fake on BOTH import surfaces (sys.modules + the
+    hermes_cli package attribute) — `from hermes_cli import kanban_db`
+    prefers getattr on the package, so batch runs that imported the real
+    module first otherwise bind the real DB (batch pollution)."""
+    import hermes_cli
+
+    fake = types.SimpleNamespace(**kw)
+    monkeypatch.setitem(sys.modules, "hermes_cli.kanban_db", fake)
+    monkeypatch.setattr(hermes_cli, "kanban_db", fake, raising=False)
+    return fake
+
+
 def test_stall_notice_wakes_sticky_dispatcher(monkeypatch):
     """Bound plan + sticky dispatcher → verified wake carries task id and
     review instructions."""
     wakes = []
 
-    def fake_wake(target, message):
-        wakes.append((target, message))
+    def fake_wake(target, message, env=None):
+        wakes.append((target, message, env))
         return True
 
-    fake_kb = types.SimpleNamespace(
+    _fake_kb_module(
+        monkeypatch,
         connect=lambda: _FakeConn(),
         sticky_dispatcher_for_task=lambda conn, task_id: "zephyr",
     )
-    monkeypatch.setitem(sys.modules, "hermes_cli.kanban_db", fake_kb)
     monkeypatch.setitem(sys.modules, "cron.scheduler", types.SimpleNamespace(
         _bridge_cli_wake=fake_wake))
     monkeypatch.setattr("agent.conversation_loop.logger", mock.Mock())
@@ -48,11 +61,13 @@ def test_stall_notice_wakes_sticky_dispatcher(monkeypatch):
     )
 
     assert len(wakes) == 1
-    target, message = wakes[0]
+    target, message, _env = wakes[0]
     assert target == "zephyr"
     assert "t_8ec07b41" in message
     assert "plan advance/fail/block" in message
     assert "plan review t_8ec07b41" in message
+    # t_bbee3124: agent-internal wake carries the skip-copy env stamp.
+    assert _env is not None and _env.get("HERMES_SEND_SKIP_COPY") == "1"
 
     # env-spawned (unbound) shape names kanban vocabulary instead
     wakes.clear()
@@ -67,13 +82,13 @@ def test_stall_notice_human_gate_no_dispatcher(monkeypatch):
     """No sticky dispatcher (self-created plan) → skip silently; the origin
     chat status is the intended signal for the human gate."""
     wakes = []
-    fake_kb = types.SimpleNamespace(
+    _fake_kb_module(
+        monkeypatch,
         connect=lambda: _FakeConn(),
         sticky_dispatcher_for_task=lambda conn, task_id: None,
     )
-    monkeypatch.setitem(sys.modules, "hermes_cli.kanban_db", fake_kb)
     monkeypatch.setitem(sys.modules, "cron.scheduler", types.SimpleNamespace(
-        _bridge_cli_wake=lambda t, m: wakes.append((t, m)) or True))
+        _bridge_cli_wake=lambda t, m, env=None: wakes.append((t, m, env)) or True))
     monkeypatch.setattr("agent.conversation_loop.logger", mock.Mock())
 
     agent = types.SimpleNamespace(agent_name="ornith", session_id="s1")
@@ -87,10 +102,11 @@ def test_stall_notice_human_gate_no_dispatcher(monkeypatch):
 def test_stall_notice_no_task_id_is_noop(monkeypatch):
     """Neither plan binding nor env task → nothing to resolve, return early."""
     wakes = []
-    monkeypatch.setitem(sys.modules, "hermes_cli.kanban_db", types.SimpleNamespace(
+    _fake_kb_module(
+        monkeypatch,
         connect=lambda: (_ for _ in ()).throw(AssertionError("must not connect")),
         sticky_dispatcher_for_task=lambda *a: None,
-    ))
+    )
     monkeypatch.setattr("agent.conversation_loop.logger", mock.Mock())
 
     agent = types.SimpleNamespace(agent_name="ornith", session_id="s1")
@@ -106,8 +122,8 @@ def test_stall_notice_failure_never_raises(monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("kanban db locked")
 
-    monkeypatch.setitem(sys.modules, "hermes_cli.kanban_db", types.SimpleNamespace(
-        connect=boom, sticky_dispatcher_for_task=boom))
+    _fake_kb_module(monkeypatch, 
+        connect=boom, sticky_dispatcher_for_task=boom)
     fake_logger = mock.Mock()
     monkeypatch.setattr("agent.conversation_loop.logger", fake_logger)
 
@@ -119,11 +135,11 @@ def test_stall_notice_failure_never_raises(monkeypatch):
     assert fake_logger.debug.called
 
     # Unconfirmed wake (False) also must not raise — logged as a warning.
-    monkeypatch.setitem(sys.modules, "hermes_cli.kanban_db", types.SimpleNamespace(
+    _fake_kb_module(monkeypatch, 
         connect=lambda: _FakeConn(),
-        sticky_dispatcher_for_task=lambda conn, task_id: "zephyr"))
+        sticky_dispatcher_for_task=lambda conn, task_id: "zephyr")
     monkeypatch.setitem(sys.modules, "cron.scheduler", types.SimpleNamespace(
-        _bridge_cli_wake=lambda t, m: False))
+        _bridge_cli_wake=lambda t, m, env=None: False))
     fake_logger.reset_mock()
     _notify_stall_dispatcher(
         agent, plan_task_id="t_8ec07b41", env_task="", bound=True,
